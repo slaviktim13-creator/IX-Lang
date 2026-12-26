@@ -10,4 +10,3 @@
 *.ixsh linguist-detectable=true
 *.ixproj linguist-language=IX-Lang
 *.ixproj linguist-detectable=true
-src/** linguist-vendored
