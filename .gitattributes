@@ -1,0 +1,13 @@
+*.ix linguist-language=IX-Lang
+*.ix linguist-detectable=true
+*.ixh linguist-language=IX-Lang
+*.ixh linguist-detectable=true
+*.ixs linguist-language=IX-Lang
+*.ixs linguist-detectable=true
+*.ixcfg linguist-language=IX-Lang
+*.ixcfg linguist-detectable=true
+*.ixsh linguist-language=IX-Lang
+*.ixsh linguist-detectable=true
+*.ixproj linguist-language=IX-Lang
+*.ixproj linguist-detectable=true
+src/** linguist-vendored
