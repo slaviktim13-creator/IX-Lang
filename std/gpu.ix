@@ -18,7 +18,18 @@ const GPU_FMT_BC7_UNORM: u32 = 98;
 const GPU_TRIANGLELIST: i64 = 4;
 const GPU_TRIANGLESTRIP: i64 = 5;
 
+// ── выбор бэкенда (одна настройка переключает весь конвейер) ──────────────
+const GPU_BACKEND_D3D11: i32 = 0;
+const GPU_BACKEND_D3D12: i32 = 1;
+const GPU_BACKEND_VULKAN: i32 = 2;
+
 extern "C" fn gpu_window_open(width: i32, height: i32, title: *u8, title_len: i64) -> i64;
+extern "C" fn gpu_window_open_ex(width: i32, height: i32, title: *u8, title_len: i64, backend: i32) -> i64;
+extern "C" fn gpu_frame_begin(handle: i64, r: f32, g: f32, b: f32, a: f32) -> i32;
+extern "C" fn gpu_frame_end(handle: i64) -> i32;
+extern "C" fn gpu_backend(handle: i64) -> i32;
+extern "C" fn gpu_gpu_time_ms(handle: i64) -> f32;
+extern "C" fn gpu_shader_blob(handle: i64, data: *u8, len: i64) -> i64;
 extern "C" fn gpu_window_poll(handle: i64) -> i32;
 extern "C" fn gpu_window_close(handle: i64) -> i32;
 extern "C" fn gpu_set_title(handle: i64, text: *u8, text_len: i64);
@@ -40,6 +51,59 @@ extern "C" fn gpu_draw(handle: i64, vb: i64, ib: i64, cb: i64, stride: i64, inde
 /// (non-Windows hosts, or no D3D11-capable adapter).
 fn gpu_init(width: i32, height: i32, title: str) -> i64 {
     return gpu_window_open(width, height, cstr(title), str_len(title));
+}
+
+/// Единая точка входа v1.5.0: `gpu_init_backend(hwnd, width, height, backend, title)`.
+/// `hwnd = 0` — окно создаётся само; существующий HWND переиспользуется.
+/// Одна настройка `backend` (GPU_BACKEND_D3D11 / D3D12 / VULKAN) переключает
+/// весь конвейер: устройство, цепочку обмена и кадровый цикл.
+/// Трёхаргументный `gpu_init(width, height, title)` из v1.4.0 остаётся как есть
+/// и открывает окно на Direct3D 11.
+fn gpu_init_backend(hwnd: i64, width: i32, height: i32, backend: i32, title: str) -> i64 {
+    let g: i64 = gpu_window_open_ex(width, height, str_ptr(title), str_len(title), backend);
+    return g;
+}
+
+/// То же без заголовка — имя окна по умолчанию.
+fn gpu_init_backend4(hwnd: i64, width: i32, height: i32, backend: i32) -> i64 {
+    return gpu_init_backend(hwnd, width, height, backend, "IX-Lang 1.5.0");
+}
+
+/// Бэкенд по умолчанию: D3D12, при неудаче D3D11, затем Vulkan.
+fn gpu_init_auto(width: i32, height: i32, title: str) -> i64 {
+    let mut g: i64 = gpu_window_open_ex(width, height, str_ptr(title), str_len(title), GPU_BACKEND_D3D12);
+    if g != 0 { return g; }
+    g = gpu_window_open_ex(width, height, str_ptr(title), str_len(title), GPU_BACKEND_D3D11);
+    if g != 0 { return g; }
+    return gpu_window_open_ex(width, height, str_ptr(title), str_len(title), GPU_BACKEND_VULKAN);
+}
+
+/// Кадр: очистка + все отрисовки идут через активный бэкенд.
+fn gpu_frame(handle: i64, r: f32, g: f32, b: f32, a: f32) -> i32 {
+    return gpu_frame_begin(handle, r, g, b, a);
+}
+
+fn gpu_frame_present(handle: i64) -> i32 {
+    return gpu_frame_end(handle);
+}
+
+/// 0 = D3D11, 1 = D3D12, 2 = Vulkan, -1 — нет устройства.
+fn gpu_active_backend(handle: i64) -> i32 {
+    if handle == 0 { return -1; }
+    return gpu_backend(handle);
+}
+
+fn gpu_backend_label(handle: i64) -> str {
+    let b: i32 = gpu_backend(handle);
+    if b == 1 { return "D3D12"; }
+    if b == 2 { return "Vulkan"; }
+    if b == 0 { return "D3D11"; }
+    return "нет";
+}
+
+/// GPU-время последнего кадра, мс (timestamp-запросы).
+fn gpu_gpu_ms(handle: i64) -> f32 {
+    return gpu_gpu_time_ms(handle);
 }
 
 fn gpu_alive(handle: i64) -> bool {
@@ -74,6 +138,38 @@ fn gpu_compile(handle: i64, hlsl: str, entry: str, target: str) -> i64 {
         cstr(target),
         str_len(target),
     );
+}
+
+/// Загрузить готовый DXBC из файла кеша `.ixscache` — без D3DCompile.
+/// Формат: `IXSC1500` (8) + SHA-256 (32) + u32 записей, затем записи
+/// `[u32 len][имя][u32 len][данные]`; берётся первая запись.
+fn gpu_shader_cached(handle: i64, cache_path: str) -> i64 {
+    let cap: i64 = 1 << 20;
+    let buf: *u8 = mem_alloc(cap);
+    let n: i64 = os_file_read_into(cache_path, buf, cap);
+    if n < 44 { mem_free(buf); return 0; }
+    let count: i64 = read_u32_le(buf, 40) as i64;
+    if count <= 0 { mem_free(buf); return 0; }
+    let name_len: i64 = read_u32_le(buf, 44) as i64;
+    let data_len: i64 = read_u32_le(buf, 48 + name_len) as i64;
+    if data_len <= 0 { mem_free(buf); return 0; }
+    let code: i64 = gpu_shader_blob(handle, buf + 52 + name_len, data_len);
+    mem_free(buf);
+    return code;
+}
+
+/// Загрузить DXBC из кеша и сразу создать вершинный шейдер.
+fn gpu_vs_cached(handle: i64, cache_path: str) -> i64 {
+    let code: i64 = gpu_shader_cached(handle, cache_path);
+    if code == 0 { return 0; }
+    return gpu_vs(handle, code);
+}
+
+/// Загрузить DXBC из кеша и сразу создать пиксельный шейдер.
+fn gpu_ps_cached(handle: i64, cache_path: str) -> i64 {
+    let code: i64 = gpu_shader_cached(handle, cache_path);
+    if code == 0 { return 0; }
+    return gpu_ps(handle, code);
 }
 
 fn gpu_vs(handle: i64, code: i64) -> i64 {

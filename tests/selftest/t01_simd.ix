@@ -1,0 +1,23 @@
+fn main() -> i32 {
+    let a: f32x4 = v4(1.0, 2.0, 3.0, 4.0);
+    let b: f32x4 = v4(10.0, 20.0, 30.0, 40.0);
+    let c: f32x4 = a + b;
+    println(str_concat("v4 hsum=", float_to_str(c.hsum())));
+    println(str_concat("v4 dot=", float_to_str(a.dot(b))));
+    let w: f32x8 = v8(1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0);
+    let s: f32 = w.hsum();
+    println(str_concat("v8 hsum=", float_to_str(s)));
+    let q: f32x8 = (w * 2.0);
+    println(str_concat("v8 hsum*2=", float_to_str(q.hsum())));
+    let f: f32x8 = v8_fma(w, w, w);
+    println(str_concat("fma hsum=", float_to_str(f.hsum())));
+    let r: f32x8 = (w * w).sqrt();
+    println(str_concat("sqrt hsum=", float_to_str(r.hsum())));
+    let buf: *f32 = mem_alloc(32) as *f32;
+    let vv: f32x8 = v8(1.5,2.5,3.5,4.5,5.5,6.5,7.5,8.5);
+    vv.store(buf);
+    let back: f32x8 = v8_load(buf);
+    println(str_concat("store/load=", float_to_str(back.hsum())));
+    println(str_concat("lane3=", float_to_str(back.get(3))));
+    return 0;
+}

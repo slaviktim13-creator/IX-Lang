@@ -1,0 +1,34 @@
+// ix_plugin.ix — Shared library (.so / .dll) ABI test exporting C and Win32 stdcall symbols.
+
+soa Particles {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+}
+
+pub extern "C" fn ix_add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+pub extern "C" fn ix_step_checksum(count: i64, dt: f32) -> f32 {
+    let mut p = Particles::new(count);
+    for i in 0..count {
+        p.x[i] = i as f32;
+        p.y[i] = (i as f32) * 0.5f32;
+        p.vx[i] = 1.5f32;
+        p.vy[i] = -2.0f32;
+    }
+    let mut acc: f32 = 0.0f32;
+    simd each q in p {
+        q.x = q.vx * dt + q.x;
+        q.y = q.vy * dt + q.y;
+        acc += sqrt(q.x * q.x + q.y * q.y);
+    }
+    p.free();
+    return acc;
+}
+
+pub extern "system" fn ix_win_callback(val: u32) -> u32 {
+    return val * 2u32 + 1u32;
+}

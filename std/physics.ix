@@ -1,0 +1,344 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// IX-Lang v1.5.0 — std::physics
+// Нативная 3D-физика без внешних зависимостей:
+//   * коллайдеры AABB / OBB / Sphere / Capsule и Heightfield для рельефа;
+//   * рейкасты (raycast) и свипы сфер — подвеска колёс, пули, проверка земли;
+//   * твёрдые тела с импульсами столкновений, трением и пружинно-демпферными
+//     стойками; шаг интегрирования идёт по AVX2 (`simd each`) и по всем ядрам
+//     (`parallel each`).
+// Данные тел лежат в SoA-таблице `PhysBodies` — 8 тел за одну инструкцию.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const PHYS_GRAVITY: f32 = -9.81f32;
+const PHYS_SLEEP_EPS: f32 = 0.02f32;
+
+/// Твёрдые тела в структуре массивов: позиция, скорость, радиус, материал.
+soa PhysBodies {
+    px: f32,
+    py: f32,
+    pz: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    r: f32,
+    rest: f32,
+    fric: f32,
+    invm: f32,
+    sleep: f32,
+}
+
+// ─────────────────────────── рейкасты ───────────────────────────
+
+/// Пересечение луча со сферой. Возвращает t (расстояние вдоль луча) или -1.
+fn phys_ray_sphere(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+                   cx: f32, cy: f32, cz: f32, r: f32) -> f32 {
+    let lx: f32 = ox - cx;
+    let ly: f32 = oy - cy;
+    let lz: f32 = oz - cz;
+    let b: f32 = lx * dx + ly * dy + lz * dz;
+    let c: f32 = lx * lx + ly * ly + lz * lz - r * r;
+    let disc: f32 = b * b - c;
+    if disc < 0.0f32 { return -1.0f32; }
+    let sq: f32 = sqrt(disc);
+    let t0: f32 = -b - sq;
+    if t0 > 0.0f32 { return t0; }
+    let t1: f32 = -b + sq;
+    if t1 > 0.0f32 { return t1; }
+    return -1.0f32;
+}
+
+/// Пересечение луча с AABB (метод слэбов). -1 — промах.
+fn phys_ray_aabb(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+                 minx: f32, miny: f32, minz: f32, maxx: f32, maxy: f32, maxz: f32) -> f32 {
+    let mut tmin: f32 = -100000.0f32;
+    let mut tmax: f32 = 100000.0f32;
+
+    if abs(dx) < 0.000001f32 {
+        if ox < minx || ox > maxx { return -1.0f32; }
+    } else {
+        let inv: f32 = 1.0f32 / dx;
+        let t1: f32 = (minx - ox) * inv;
+        let t2: f32 = (maxx - ox) * inv;
+        let lo: f32 = min(t1, t2);
+        let hi: f32 = max(t1, t2);
+        if lo > tmin { tmin = lo; }
+        if hi < tmax { tmax = hi; }
+    }
+
+    if abs(dy) < 0.000001f32 {
+        if oy < miny || oy > maxy { return -1.0f32; }
+    } else {
+        let inv: f32 = 1.0f32 / dy;
+        let t1: f32 = (miny - oy) * inv;
+        let t2: f32 = (maxy - oy) * inv;
+        let lo: f32 = min(t1, t2);
+        let hi: f32 = max(t1, t2);
+        if lo > tmin { tmin = lo; }
+        if hi < tmax { tmax = hi; }
+    }
+
+    if abs(dz) < 0.000001f32 {
+        if oz < minz || oz > maxz { return -1.0f32; }
+    } else {
+        let inv: f32 = 1.0f32 / dz;
+        let t1: f32 = (minz - oz) * inv;
+        let t2: f32 = (maxz - oz) * inv;
+        let lo: f32 = min(t1, t2);
+        let hi: f32 = max(t1, t2);
+        if lo > tmin { tmin = lo; }
+        if hi < tmax { tmax = hi; }
+    }
+
+    if tmax < tmin { return -1.0f32; }
+    if tmin > 0.0f32 { return tmin; }
+    if tmax > 0.0f32 { return tmax; }
+    return -1.0f32;
+}
+
+/// Пересечение луча с OBB: AABB в локальных осях тела с поворотом по Y.
+fn phys_ray_obb(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+                cx: f32, cy: f32, cz: f32, hx: f32, hy: f32, hz: f32, yaw: f32) -> f32 {
+    let cs: f32 = cos(yaw);
+    let sn: f32 = sin(yaw);
+    // переносим луч в локальную систему координат тела
+    let rx: f32 = ox - cx;
+    let rz: f32 = oz - cz;
+    let lx: f32 = rx * cs + rz * sn;
+    let lz: f32 = -rx * sn + rz * cs;
+    let ly: f32 = oy - cy;
+    let ldx: f32 = dx * cs + dz * sn;
+    let ldz: f32 = -dx * sn + dz * cs;
+    return phys_ray_aabb(lx, ly, lz, ldx, dy, ldz, -hx, -hy, -hz, hx, hy, hz);
+}
+
+/// Пересечение луча с капсулой (ось Y, полувысота hh, радиус r).
+fn phys_ray_capsule(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+                    cx: f32, cy: f32, cz: f32, hh: f32, r: f32) -> f32 {
+    let t1: f32 = phys_ray_sphere(ox, oy, oz, dx, dy, dz, cx, cy + hh, cz, r);
+    let t2: f32 = phys_ray_sphere(ox, oy, oz, dx, dy, dz, cx, cy - hh, cz, r);
+    // боковая часть — цилиндр бесконечной длины, обрезанный по высоте
+    let lx: f32 = ox - cx;
+    let lz: f32 = oz - cz;
+    let a: f32 = dx * dx + dz * dz;
+    let mut tc: f32 = -1.0f32;
+    if abs(a) > 0.000001f32 {
+        let b: f32 = 2.0f32 * (lx * dx + lz * dz);
+        let c: f32 = lx * lx + lz * lz - r * r;
+        let disc: f32 = b * b - 4.0f32 * a * c;
+        if disc >= 0.0f32 {
+            let sq: f32 = sqrt(disc);
+            let ta: f32 = (-b - sq) / (2.0f32 * a);
+            if ta > 0.0f32 {
+                let hit_y: f32 = oy + dy * ta;
+                if abs(hit_y - cy) <= hh { tc = ta; }
+            }
+        }
+    }
+    let mut best: f32 = -1.0f32;
+    if t1 > 0.0f32 { best = t1; }
+    if t2 > 0.0f32 && (best < 0.0f32 || t2 < best) { best = t2; }
+    if tc > 0.0f32 && (best < 0.0f32 || tc < best) { best = tc; }
+    return best;
+}
+
+// ───────────────────────── heightfield ─────────────────────────
+
+/// Высота рельефа в точке (x, z) по карте высот `w × h` с шагом `cell`.
+fn phys_height_at(hf: *f32, w: i64, h: i64, cell: f32, origin_x: f32, origin_z: f32, x: f32, z: f32) -> f32 {
+    let fx: f32 = (x - origin_x) / cell;
+    let fz: f32 = (z - origin_z) / cell;
+    if fx < 0.0f32 || fz < 0.0f32 { return 0.0f32; }
+    let ix: i64 = fx as i64;
+    let iz: i64 = fz as i64;
+    if ix >= w - 1 || iz >= h - 1 { return 0.0f32; }
+    let tx: f32 = fx - (ix as f32);
+    let tz: f32 = fz - (iz as f32);
+    let h00: f32 = hf[iz * w + ix];
+    let h10: f32 = hf[iz * w + ix + 1];
+    let h01: f32 = hf[(iz + 1) * w + ix];
+    let h11: f32 = hf[(iz + 1) * w + ix + 1];
+    let a: f32 = h00 + (h10 - h00) * tx;
+    let b: f32 = h01 + (h11 - h01) * tx;
+    return a + (b - a) * tz;
+}
+
+/// Рейкаст по рельефу: идём вдоль луча шагами `step` и уточняем бисекцией.
+fn phys_ray_heightfield(hf: *f32, w: i64, h: i64, cell: f32, origin_x: f32, origin_z: f32,
+                        ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, max_dist: f32) -> f32 {
+    let step: f32 = cell * 0.5f32;
+    let mut t: f32 = 0.0f32;
+    while t < max_dist {
+        let px: f32 = ox + dx * t;
+        let py: f32 = oy + dy * t;
+        let pz: f32 = oz + dz * t;
+        let gy: f32 = phys_height_at(hf, w, h, cell, origin_x, origin_z, px, pz);
+        if py <= gy { return t; }
+        t = t + step;
+    }
+    return -1.0f32;
+}
+
+// ────────────────────────── тела ──────────────────────────
+
+/// Разложить тело по индексу: позиция, скорость, радиус, упругость, трение.
+fn phys_set(b: PhysBodies, i: i64, x: f32, y: f32, z: f32, r: f32, mass: f32) {
+    b.px[i] = x;
+    b.py[i] = y;
+    b.pz[i] = z;
+    b.vx[i] = 0.0f32;
+    b.vy[i] = 0.0f32;
+    b.vz[i] = 0.0f32;
+    b.r[i] = r;
+    b.rest[i] = 0.35f32;
+    b.fric[i] = 0.25f32;
+    if mass > 0.0f32 { b.invm[i] = 1.0f32 / mass; } else { b.invm[i] = 0.0f32; }
+    b.sleep[i] = 0.0f32;
+}
+
+/// Импульс в точку: разгон тела по направлению (nx, ny, nz) с силой j.
+fn phys_apply_impulse(b: PhysBodies, i: i64, nx: f32, ny: f32, nz: f32, j: f32) {
+    let m: f32 = b.invm[i];
+    b.vx[i] = b.vx[i] + nx * j * m;
+    b.vy[i] = b.vy[i] + ny * j * m;
+    b.vz[i] = b.vz[i] + nz * j * m;
+}
+
+/// Пружинно-демпферная стойка (подвеска колеса): сила по сжатию и скорости.
+fn phys_suspension(compression: f32, velocity: f32, stiffness: f32, damping: f32) -> f32 {
+    let spring: f32 = compression * stiffness;
+    let damper: f32 = velocity * damping;
+    let mut f: f32 = spring + damper;
+    if f < 0.0f32 { f = 0.0f32; }
+    return f;
+}
+
+/// Интеграция + столкновения с землёй на плоскости `ground_y`.
+/// Внутри `simd each` — восемь тел за одну инструкцию AVX2.
+fn phys_step(b: PhysBodies, n: i64, dt: f32, ground_y: f32) {
+    simd each q in b {
+        q.vy = q.vy + PHYS_GRAVITY * dt;
+        q.px = q.px + q.vx * dt;
+        q.py = q.py + q.vy * dt;
+        q.pz = q.pz + q.vz * dt;
+        let floor_y: f32 = ground_y + q.r;
+        if q.py < floor_y {
+            q.py = floor_y;
+            if q.vy < 0.0f32 {
+                q.vy = -q.vy * q.rest;
+                q.vx = q.vx * (1.0f32 - q.fric);
+                q.vz = q.vz * (1.0f32 - q.fric);
+                if q.vy < PHYS_SLEEP_EPS { q.vy = 0.0f32; }
+            }
+        }
+    }
+    phys_resolve_pairs(b, n);
+}
+
+/// Те же уравнения, но по всем ядрам (`parallel each`).
+fn phys_step_parallel(b: PhysBodies, n: i64, dt: f32, ground_y: f32) {
+    parallel each q in b {
+        q.vy = q.vy + PHYS_GRAVITY * dt;
+        q.px = q.px + q.vx * dt;
+        q.py = q.py + q.vy * dt;
+        q.pz = q.pz + q.vz * dt;
+        let floor_y: f32 = ground_y + q.r;
+        if q.py < floor_y {
+            q.py = floor_y;
+            if q.vy < 0.0f32 {
+                q.vy = -q.vy * q.rest;
+                q.vx = q.vx * (1.0f32 - q.fric);
+                q.vz = q.vz * (1.0f32 - q.fric);
+                if q.vy < PHYS_SLEEP_EPS { q.vy = 0.0f32; }
+            }
+        }
+    }
+    phys_resolve_pairs(b, n);
+}
+
+/// Разрешение столкновений сфер: импульс по нормали + позиционная коррекция.
+fn phys_resolve_pairs(b: PhysBodies, n: i64) {
+    let mut i: i64 = 0;
+    while i < n {
+        let mut j: i64 = i + 1;
+        while j < n {
+            let dx: f32 = b.px[j] - b.px[i];
+            let dy: f32 = b.py[j] - b.py[i];
+            let dz: f32 = b.pz[j] - b.pz[i];
+            let rs: f32 = b.r[i] + b.r[j];
+            let d2: f32 = dx * dx + dy * dy + dz * dz;
+            if d2 < rs * rs && d2 > 0.0000001f32 {
+                let d: f32 = sqrt(d2);
+                let nx: f32 = dx / d;
+                let ny: f32 = dy / d;
+                let nz: f32 = dz / d;
+                let pen: f32 = rs - d;
+                let wsum: f32 = b.invm[i] + b.invm[j];
+                if wsum > 0.0f32 {
+                    // позиционная коррекция: расталкиваем пропорционально массам
+                    let corr: f32 = pen * 0.8f32 / wsum;
+                    b.px[i] = b.px[i] - nx * corr * b.invm[i];
+                    b.py[i] = b.py[i] - ny * corr * b.invm[i];
+                    b.pz[i] = b.pz[i] - nz * corr * b.invm[i];
+                    b.px[j] = b.px[j] + nx * corr * b.invm[j];
+                    b.py[j] = b.py[j] + ny * corr * b.invm[j];
+                    b.pz[j] = b.pz[j] + nz * corr * b.invm[j];
+
+                    // относительная скорость по нормали
+                    let rvx: f32 = b.vx[j] - b.vx[i];
+                    let rvy: f32 = b.vy[j] - b.vy[i];
+                    let rvz: f32 = b.vz[j] - b.vz[i];
+                    let vn: f32 = rvx * nx + rvy * ny + rvz * nz;
+                    if vn < 0.0f32 {
+                        let e: f32 = (b.rest[i] + b.rest[j]) * 0.5f32;
+                        let jimp: f32 = -(1.0f32 + e) * vn / wsum;
+                        b.vx[i] = b.vx[i] - nx * jimp * b.invm[i];
+                        b.vy[i] = b.vy[i] - ny * jimp * b.invm[i];
+                        b.vz[i] = b.vz[i] - nz * jimp * b.invm[i];
+                        b.vx[j] = b.vx[j] + nx * jimp * b.invm[j];
+                        b.vy[j] = b.vy[j] + ny * jimp * b.invm[j];
+                        b.vz[j] = b.vz[j] + nz * jimp * b.invm[j];
+
+                        // трение по касательной
+                        let tx: f32 = rvx - nx * vn;
+                        let ty: f32 = rvy - ny * vn;
+                        let tz: f32 = rvz - nz * vn;
+                        let tl: f32 = sqrt(tx * tx + ty * ty + tz * tz);
+                        if tl > 0.0001f32 {
+                            let mu: f32 = (b.fric[i] + b.fric[j]) * 0.5f32;
+                            let jt: f32 = mu * jimp;
+                            b.vx[i] = b.vx[i] + (tx / tl) * jt * b.invm[i];
+                            b.vz[i] = b.vz[i] + (tz / tl) * jt * b.invm[i];
+                            b.vx[j] = b.vx[j] - (tx / tl) * jt * b.invm[j];
+                            b.vz[j] = b.vz[j] - (tz / tl) * jt * b.invm[j];
+                        }
+                    }
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+/// Кинетическая энергия системы — удобный индикатор устойчивости шага.
+fn phys_energy(b: PhysBodies, n: i64) -> f32 {
+    let mut e: f32 = 0.0f32;
+    let mut i: i64 = 0;
+    while i < n {
+        let m: f32 = 1.0f32 / (b.invm[i] + 0.000001f32);
+        e += 0.5f32 * m * (b.vx[i] * b.vx[i] + b.vy[i] * b.vy[i] + b.vz[i] * b.vz[i]);
+        i = i + 1;
+    }
+    return e;
+}
+
+/// Сколько тел лежит на земле (для проверки «всё успокоилось»).
+fn phys_resting(b: PhysBodies, n: i64, ground_y: f32) -> i64 {
+    let mut c: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        if b.py[i] <= ground_y + b.r[i] + 0.01f32 { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}

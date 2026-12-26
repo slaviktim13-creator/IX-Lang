@@ -1,0 +1,24 @@
+// f32 scalar math methods, pointer arithmetic and casts.
+fn main() -> i32 {
+    let x: f32 = 2.25;
+    println(str_concat("sqrt=", float_to_str(x.sqrt())));
+    println(str_concat("abs=", float_to_str((0.0 - x).abs())));
+    println(str_concat("pow=", float_to_str(x.pow(3.0))));
+    println(str_concat("floor=", float_to_str(x.floor())));
+    println(str_concat("min=", float_to_str(x.min(1.5))));
+    println(str_concat("max=", float_to_str(x.max(9.5))));
+    println(str_concat("clamp=", float_to_str(x.clamp(0.0, 1.0))));
+
+    let buf: *f32 = mem_alloc(64) as *f32;
+    let mut i: i64 = 0;
+    while i < 16 {
+        buf[i] = (i as f32) * 1.5;
+        i = i + 1;
+    }
+    // pointer walk with `+` on a raw pointer
+    let p: *f32 = buf + 4;
+    println(str_concat("p4=", float_to_str(p[0])));
+    println(str_concat("p4+2=", float_to_str((p + 2)[0])));
+    mem_free(buf as *u8);
+    return 0;
+}

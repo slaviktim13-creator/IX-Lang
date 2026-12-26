@@ -1,0 +1,6 @@
+from_buf=IX-1.4
+len=6
+concat=IX-1.4-lang v1.4.0
+int=-123456789
+float=2.500000
+slice=IX

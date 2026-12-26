@@ -1,0 +1,286 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// IX-Lang v1.5.0 — std::audio
+// Нативный звук без сторонних DLL: загрузка WAV, микширование каналов,
+// управление высотой тона (pitch — обороты двигателя) и 3D-позиционирование
+// источника относительно слушателя. Микшер работает в f32 и складывает
+// каналы в стереопару, готовую к выдаче в WASAPI/XAudio2 на Windows.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const AUDIO_MAX_GAIN: f32 = 4.0f32;
+
+/// Голос микшера: один проигрываемый сэмпл.
+struct AudioVoice {
+    data: *f32,
+    frames: i64,
+    cursor: f32,
+    gain: f32,
+    pitch: f32,
+    pan: f32,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    active: i64,
+}
+
+impl AudioVoice {
+    fn make() -> AudioVoice {
+        let v: AudioVoice = AudioVoice {
+            data: 0 as *f32, frames: 0, cursor: 0.0f32, gain: 1.0f32, pitch: 1.0f32,
+            pan: 0.0f32, sx: 0.0f32, sy: 0.0f32, sz: 0.0f32, active: 0,
+        };
+        return v;
+    }
+    fn is_active(self) -> bool { return self.active != 0; }
+}
+
+/// Привязать моно-сэмпл к голосу и включить его. Голоса живут в массиве
+/// `*AudioVoice` (структуры в IX передаются по значению, поэтому изменяющие
+/// операции работают через указатель).
+fn audio_voice_play(v: *AudioVoice, data: *f32, frames: i64, gain: f32, pitch: f32) {
+    v[0].data = data;
+    v[0].frames = frames;
+    v[0].cursor = 0.0f32;
+    v[0].gain = gain;
+    v[0].pitch = pitch;
+    v[0].active = 1;
+}
+
+fn audio_voice_stop(v: *AudioVoice) {
+    v[0].active = 0;
+    v[0].cursor = 0.0f32;
+}
+
+/// Разбор WAV (PCM 16 бит, моно/стерео) в f32-буфер. Возвращает число кадров.
+fn audio_wav_decode(bytes: str, out: *f32, cap_frames: i64) -> i64 {
+    let n: i64 = str_len(bytes);
+    if n < 44 { return -1; }
+    if str_byte(bytes, 0) != 82 { return -1; }   // 'R'
+    if str_byte(bytes, 1) != 73 { return -1; }   // 'I'
+    if str_byte(bytes, 2) != 70 { return -1; }   // 'F'
+    if str_byte(bytes, 3) != 70 { return -1; }   // 'F'
+
+    let mut at: i64 = 12;
+    let mut channels: i64 = 1;
+    let mut bits: i64 = 16;
+    let mut data_at: i64 = -1;
+    let mut data_len: i64 = 0;
+
+    while at + 8 <= n {
+        let id0: i64 = str_byte(bytes, at) as i64;
+        let id1: i64 = str_byte(bytes, at + 1) as i64;
+        let sz: i64 = (str_byte(bytes, at + 4) as i64) | ((str_byte(bytes, at + 5) as i64) << 8)
+                    | ((str_byte(bytes, at + 6) as i64) << 16) | ((str_byte(bytes, at + 7) as i64) << 24);
+        if id0 == 102 && id1 == 109 {          // 'fm' — fmt
+            if at + 22 < n {
+                channels = (str_byte(bytes, at + 10) as i64) | ((str_byte(bytes, at + 11) as i64) << 8);
+                bits = (str_byte(bytes, at + 22) as i64) | ((str_byte(bytes, at + 23) as i64) << 8);
+            }
+        }
+        if id0 == 100 && id1 == 97 {           // 'da' — data
+            data_at = at + 8;
+            data_len = sz;
+        }
+        at = at + 8 + sz + (sz & 1);
+    }
+    if data_at < 0 || bits != 16 { return -1; }
+    let step: i64 = (channels * bits) / 8;
+    if step <= 0 { return -1; }
+    let frames: i64 = data_len / step;
+    let mut i: i64 = 0;
+    while i < frames && i < cap_frames {
+        let p: i64 = data_at + i * step;
+        let lo: i64 = str_byte(bytes, p) as i64;
+        let hi: i64 = str_byte(bytes, p + 1) as i64;
+        let mut sv: i64 = lo | (hi << 8);
+        if sv > 32767 { sv = sv - 65536; }
+        out[i] = (sv as f32) / 32768.0f32;
+        i = i + 1;
+    }
+    return frames;
+}
+
+/// Высота тона из оборотов: 1000 об/мин → 1.0 (базовая частота двигателя).
+fn audio_pitch_from_rpm(rpm: f32, base_rpm: f32) -> f32 {
+    if base_rpm <= 0.0f32 { return 1.0f32; }
+    let mut p: f32 = rpm / base_rpm;
+    if p < 0.25f32 { p = 0.25f32; }
+    if p > 4.0f32 { p = 4.0f32; }
+    return p;
+}
+
+/// Затухание по расстоянию: 1 на нуле, 0 дальше `max_dist`.
+fn audio_attenuation(dist: f32, max_dist: f32) -> f32 {
+    if max_dist <= 0.0f32 { return 1.0f32; }
+    let mut t: f32 = 1.0f32 - dist / max_dist;
+    if t < 0.0f32 { t = 0.0f32; }
+    if t > 1.0f32 { t = 1.0f32; }
+    return t * t;
+}
+
+/// 3D-позиционирование: панорама -1..1 и громкость по позиции источника
+/// относительно слушателя (позиция + курс).
+fn audio_spatialize(lx: f32, ly: f32, lz: f32, yaw: f32,
+                    sx: f32, sy: f32, sz: f32, max_dist: f32, out_gain: *f32, out_pan: *f32) {
+    let dx: f32 = sx - lx;
+    let dy: f32 = sy - ly;
+    let dz: f32 = sz - lz;
+    let dist: f32 = sqrt(dx * dx + dy * dy + dz * dz);
+    out_gain[0] = audio_attenuation(dist, max_dist);
+    // локальные оси слушателя: forward = (sin yaw, 0, cos yaw), right = (cos yaw, 0, -sin yaw)
+    let cs: f32 = cos(yaw);
+    let sn: f32 = sin(yaw);
+    let rx: f32 = dx * cs - dz * sn;
+    if dist > 0.001f32 {
+        out_pan[0] = rx / dist;
+    } else {
+        out_pan[0] = 0.0f32;
+    }
+}
+
+/// Микширование всех голосов в стереопару. Возвращает число активных голосов.
+fn audio_mix(voices: *AudioVoice, n: i64, left: *f32, right: *f32, frames: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < frames {
+        left[i] = 0.0f32;
+        right[i] = 0.0f32;
+        i = i + 1;
+    }
+    let mut active: i64 = 0;
+    let mut v: i64 = 0;
+    while v < n {
+        let vo: *AudioVoice = voices + v;
+        if vo[0].active != 0 {
+            active = active + 1;
+            let mut f: i64 = 0;
+            while f < frames {
+                let cur: f32 = vo[0].cursor;
+                let idx: i64 = cur as i64;
+                if idx >= vo[0].frames {
+                    vo[0].active = 0;
+                    f = frames;
+                } else {
+                    let s: f32 = vo[0].data[idx] * vo[0].gain;
+                    let pan: f32 = vo[0].pan;
+                    let gl: f32 = s * (1.0f32 - pan) * 0.5f32;
+                    let gr: f32 = s * (1.0f32 + pan) * 0.5f32;
+                    left[f] = left[f] + gl;
+                    right[f] = right[f] + gr;
+                    vo[0].cursor = cur + vo[0].pitch;
+                    f = f + 1;
+                }
+            }
+        }
+        v = v + 1;
+    }
+    // мягкое ограничение по амплитуде
+    i = 0;
+    while i < frames {
+        if left[i] > 1.0f32 { left[i] = 1.0f32; }
+        if left[i] < -1.0f32 { left[i] = -1.0f32; }
+        if right[i] > 1.0f32 { right[i] = 1.0f32; }
+        if right[i] < -1.0f32 { right[i] = -1.0f32; }
+        i = i + 1;
+    }
+    return active;
+}
+
+fn audio_put_u32(buf: *u8, at: i64, v: i64) {
+    buf[at] = (v & 255) as u8;
+    buf[at + 1] = ((v >> 8) & 255) as u8;
+    buf[at + 2] = ((v >> 16) & 255) as u8;
+    buf[at + 3] = ((v >> 24) & 255) as u8;
+}
+
+fn audio_put_u16(buf: *u8, at: i64, v: i64) {
+    buf[at] = (v & 255) as u8;
+    buf[at + 1] = ((v >> 8) & 255) as u8;
+}
+
+/// Собрать WAV (PCM 16 бит, стерео) из двух f32-буферов. Возвращает длину.
+fn audio_wav_build(left: *f32, right: *f32, frames: i64, sr: i64, out: *u8, cap: i64) -> i64 {
+    let data_bytes: i64 = frames * 4;
+    let total: i64 = 44 + data_bytes;
+    if total > cap { return -1; }
+    audio_put_u32(out, 0, 1179011410);      // "RIFF"
+    audio_put_u32(out, 4, total - 8);
+    audio_put_u32(out, 8, 1163280727);      // "WAVE"
+    audio_put_u32(out, 12, 544501094);      // "fmt "
+    audio_put_u32(out, 16, 16);
+    audio_put_u16(out, 20, 1);              // PCM
+    audio_put_u16(out, 22, 2);              // стерео
+    audio_put_u32(out, 24, sr);
+    audio_put_u32(out, 28, sr * 4);
+    audio_put_u16(out, 32, 4);
+    audio_put_u16(out, 34, 16);
+    audio_put_u32(out, 36, 544501097);      // "data"
+    audio_put_u32(out, 40, data_bytes);
+    let mut i: i64 = 0;
+    while i < frames {
+        let l: i64 = (left[i] * 32000.0f32) as i64;
+        let r: i64 = (right[i] * 32000.0f32) as i64;
+        audio_put_u16(out, 44 + i * 4, l);
+        audio_put_u16(out, 46 + i * 4, r);
+        i = i + 1;
+    }
+    return total;
+}
+
+/// Записать стерео в WAV-файл: `audio_wav_build` + запись на диск.
+fn audio_write_wav(path: str, left: *f32, right: *f32, frames: i64, sr: i64) -> bool {
+    let cap: i64 = 44 + frames * 4 + 16;
+    let buf: *u8 = mem_alloc(cap);
+    let n: i64 = audio_wav_build(left, right, frames, sr, buf, cap);
+    if n <= 0 { return false; }
+    let ok: bool = os_append_file(path, str_from_buf(buf, 0, n));
+    mem_free(buf);
+    return ok;
+}
+
+/// Пиковое значение — быстрый индикатор «звук есть».
+fn audio_peak(buf: *f32, frames: i64) -> f32 {
+    let mut p: f32 = 0.0f32;
+    let mut i: i64 = 0;
+    while i < frames {
+        let v: f32 = abs(buf[i]);
+        if v > p { p = v; }
+        i = i + 1;
+    }
+    return p;
+}
+
+/// RMS — громкость в привычных единицах.
+fn audio_rms(buf: *f32, frames: i64) -> f32 {
+    if frames <= 0 { return 0.0f32; }
+    let mut s: f32 = 0.0f32;
+    let mut i: i64 = 0;
+    while i < frames {
+        s += buf[i] * buf[i];
+        i = i + 1;
+    }
+    return sqrt(s / (frames as f32));
+}
+
+/// Процедурный тон: синус заданной частоты с затуханием — звук столкновения.
+fn audio_make_tone(out: *f32, frames: i64, freq: f32, sr: f32, decay: f32) {
+    let mut i: i64 = 0;
+    while i < frames {
+        let t: f32 = (i as f32) / sr;
+        let env: f32 = exp_neg(t * decay);
+        out[i] = sin(2.0f32 * 3.14159265f32 * freq * t) * env * 0.8f32;
+        i = i + 1;
+    }
+}
+
+fn exp_neg(x: f32) -> f32 {
+    // e^-x через встроенную экспоненту недоступно — ряд с быстрой сходимостью
+    let mut v: f32 = 1.0f32;
+    let mut term: f32 = 1.0f32;
+    let mut k: i64 = 1;
+    while k < 12 {
+        term = term * (-x) / (k as f32);
+        v = v + term;
+        k = k + 1;
+    }
+    if v < 0.0f32 { v = 0.0f32; }
+    return v;
+}

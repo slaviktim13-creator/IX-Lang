@@ -1,0 +1,9 @@
+config App from "app.ixcfg";
+
+fn main() -> i32 {
+    let cfg: App = App_default();
+    println(str_concat("max_upload=", int_to_str(cfg.max_upload_bytes as i64)));
+    println(str_concat("msaa=", int_to_str(cfg.render_msaa as i64)));
+    println(str_concat("hdr=", int_to_str(cfg.render_hdr as i64)));
+    return 0;
+}

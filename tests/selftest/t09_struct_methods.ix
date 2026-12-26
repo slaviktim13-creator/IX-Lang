@@ -1,0 +1,53 @@
+// Structs, method receivers (`self`), static constructors, field mutation.
+struct Counter {
+    total: i64,
+    steps: i64,
+}
+
+struct Bucket {
+    sum: f32,
+    count: i64,
+}
+
+impl Counter {
+    fn start() -> Counter {
+        let c: Counter = Counter { total: 0, steps: 0 };
+        return c;
+    }
+    fn bump(self, n: i64) -> i64 {
+        let prev: i64 = self.total;
+        self.total = self.total + n;
+        self.steps = self.steps + 1;
+        return prev;
+    }
+}
+
+impl Bucket {
+    fn add(self, v: f32) {
+        self.sum = self.sum + v;
+        self.count = self.count + 1;
+    }
+    fn mean(self) -> f32 {
+        if self.count == 0 {
+            return 0.0;
+        }
+        let n: f32 = self.count as f32;
+        return self.sum / n;
+    }
+}
+
+fn main() -> i32 {
+    let mut c: Counter = Counter::start();
+    let first: i64 = c.bump(5);
+    let _second: i64 = c.bump(37);
+    println(str_concat("total=", int_to_str(c.total)));
+    println(str_concat("steps=", int_to_str(c.steps)));
+    println(str_concat("first=", int_to_str(first)));
+
+    let mut b: Bucket = Bucket { sum: 0.0, count: 0 };
+    b.add(1.5);
+    b.add(2.5);
+    b.add(6.0);
+    println(str_concat("mean=", float_to_str(b.mean())));
+    return 0;
+}

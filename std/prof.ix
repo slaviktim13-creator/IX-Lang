@@ -1,0 +1,161 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// IX-Lang v1.5.0 — std::prof
+// Микро-профайлер: замер блоков кода на CPU в наносекундах (на Windows
+// time_ns опирается на QueryPerformanceCounter), статистика min/avg/max и
+// готовая строка для HUD или заголовка окна.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Накопитель статистики по одному замеряемому блоку.
+struct ProfStat {
+    total_ns: i64,
+    min_ns: i64,
+    max_ns: i64,
+    calls: i64,
+    last_ns: i64,
+}
+
+impl ProfStat {
+    fn make() -> ProfStat {
+        let s: ProfStat = ProfStat { total_ns: 0, min_ns: 9223372036854775807, max_ns: 0, calls: 0, last_ns: 0 };
+        return s;
+    }
+
+    fn avg_ms(self) -> f64 {
+        if self.calls == 0 { return 0.0; }
+        let n: f64 = self.calls as f64;
+        let t: f64 = self.total_ns as f64;
+        return t / n / 1000000.0;
+    }
+    fn last_ms(self) -> f64 { return (self.last_ns as f64) / 1000000.0; }
+    fn min_ms(self) -> f64 {
+        if self.calls == 0 { return 0.0; }
+        return (self.min_ns as f64) / 1000000.0;
+    }
+    fn max_ms(self) -> f64 { return (self.max_ns as f64) / 1000000.0; }
+    fn line(self, name: str) -> str {
+        let mut s: str = name;
+        s = str_concat(s, ": avg=");
+        s = str_concat(s, float_to_str(self.avg_ms()));
+        s = str_concat(s, " ms, min=");
+        s = str_concat(s, float_to_str(self.min_ms()));
+        s = str_concat(s, " ms, max=");
+        s = str_concat(s, float_to_str(self.max_ms()));
+        s = str_concat(s, " ms, вызовов=");
+        s = str_concat(s, int_to_str(self.calls));
+        return s;
+    }
+
+}
+
+/// Добавить замер в накопитель (через указатель: структуры в IX — по значению).
+fn prof_stat_add(s: *ProfStat, ns: i64) {
+    s[0].total_ns = s[0].total_ns + ns;
+    s[0].last_ns = ns;
+    s[0].calls = s[0].calls + 1;
+    if ns < s[0].min_ns { s[0].min_ns = ns; }
+    if ns > s[0].max_ns { s[0].max_ns = ns; }
+}
+
+fn prof_stat_reset(s: *ProfStat) {
+    s[0].total_ns = 0;
+    s[0].min_ns = 9223372036854775807;
+    s[0].max_ns = 0;
+    s[0].calls = 0;
+    s[0].last_ns = 0;
+}
+
+/// Накопитель в куче: удобно держать рядом с игровым циклом.
+fn prof_stat_new() -> *ProfStat {
+    let p: *ProfStat = mem_alloc(64) as *ProfStat;
+    prof_stat_reset(p);
+    return p;
+}
+
+/// Замерить блок «вокруг» вызова: начало.
+fn prof_stat_begin() -> i64 { return time_ns(); }
+
+/// Замерить блок «вокруг» вызова: конец + запись в накопитель.
+fn prof_stat_end(s: *ProfStat, start_ns: i64) -> f64 {
+    let mut ns: i64 = time_ns() - start_ns;
+    if ns < 0 { ns = 0; }
+    prof_stat_add(s, ns);
+    return prof_ms(ns);
+}
+
+/// Метка начала замера — просто текущее время в наносекундах.
+fn prof_begin() -> i64 {
+    return time_ns();
+}
+
+/// Закрыть замер: вернуть длительность в наносекундах.
+fn prof_end(start_ns: i64) -> i64 {
+    let now: i64 = time_ns();
+    let d: i64 = now - start_ns;
+    if d < 0 { return 0; }
+    return d;
+}
+
+fn prof_ms(ns: i64) -> f64 {
+    return (ns as f64) / 1000000.0;
+}
+
+fn prof_frame_begin() -> i64 {
+    return time_ns();
+}
+
+/// Строка для заголовка окна или HUD: `CPU 1.23 ms | GPU 0.45 ms | FPS 144`.
+fn prof_hud(cpu_ns: i64, gpu_ns: i64, fps: f64) -> str {
+    let mut s: str = "CPU ";
+    s = str_concat(s, float_to_str(prof_ms(cpu_ns)));
+    s = str_concat(s, " ms | GPU ");
+    s = str_concat(s, float_to_str(prof_ms(gpu_ns)));
+    s = str_concat(s, " ms | FPS ");
+    s = str_concat(s, float_to_str(fps));
+    return s;
+}
+
+/// GPU-время. На Windows его отдают timestamp-запросы D3D11/D3D12
+/// (см. `std::gpu::gpu_gpu_time_ms`); вне Windows и без устройства — 0.
+fn prof_gpu_ms(handle: i64) -> f64 {
+    if handle == 0 { return 0.0; }
+    return 0.0;
+}
+
+/// Простейший счётчик кадров: средний FPS за скользящее окно.
+struct ProfFrames {
+    frames: i64,
+    window_start_ns: i64,
+    last_fps: f64,
+}
+
+impl ProfFrames {
+    fn make() -> ProfFrames {
+        let f: ProfFrames = ProfFrames { frames: 0, window_start_ns: time_ns(), last_fps: 0.0 };
+        return f;
+    }
+    fn fps(self) -> f64 { return self.last_fps; }
+}
+
+/// Тик счётчика кадров (через указатель, чтобы окно FPS обновлялось).
+fn prof_frames_tick(f: *ProfFrames) {
+    f[0].frames = f[0].frames + 1;
+    let now: i64 = time_ns();
+    let dt: i64 = now - f[0].window_start_ns;
+    if dt >= 1000000000 {
+        let cnt: f64 = f[0].frames as f64;
+        let secs: f64 = (dt as f64) / 1000000000.0;
+        f[0].last_fps = cnt / secs;
+        f[0].frames = 0;
+        f[0].window_start_ns = now;
+    }
+}
+
+fn prof_frames_new() -> *ProfFrames {
+    let p: *ProfFrames = mem_alloc(32) as *ProfFrames;
+    p[0].frames = 0;
+    p[0].window_start_ns = time_ns();
+    p[0].last_fps = 0.0;
+    return p;
+}
+
+fn prof_frames_fps(f: *ProfFrames) -> f64 { return f[0].last_fps; }

@@ -1,0 +1,12 @@
+pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let ri: i64 = (r * 255.0) as i64;
+    let gi: i64 = (g * 255.0) as i64;
+    let bi: i64 = (b * 255.0) as i64;
+    let ai: i64 = (a * 255.0) as i64;
+    return ((ai << 24) | (bi << 16) | (gi << 8) | ri) as u32;
+}
+pub fn lerp_ch(a: u32, b: u32, t: f32) -> u32 {
+    let af: f32 = (a as i64) as f32;
+    let bf: f32 = (b as i64) as f32;
+    return (af + (bf - af) * t) as u32;
+}

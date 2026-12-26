@@ -1,0 +1,40 @@
+// Helper module imported by hello_app.ix to verify IX-Lang multi-file imports.
+
+const PI_F64: f64 = 3.141592653589793;
+
+struct Vec2 {
+    x: f32,
+    y: f32,
+}
+
+impl Vec2 {
+    fn new(x: f32, y: f32) -> Vec2 {
+        return Vec2 { x: x, y: y };
+    }
+
+    fn length_sq(&self) -> f32 {
+        return self.x * self.x + self.y * self.y;
+    }
+
+    fn length(&self) -> f32 {
+        return sqrt(self.length_sq());
+    }
+
+    fn dot(&self, ox: f32, oy: f32) -> f32 {
+        return self.x * ox + self.y * oy;
+    }
+}
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n;
+    }
+    let mut a: i64 = 0;
+    let mut b: i64 = 1;
+    for i in 2..(n + 1) {
+        let tmp = a + b;
+        a = b;
+        b = tmp;
+    }
+    return b;
+}

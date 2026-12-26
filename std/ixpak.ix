@@ -1,0 +1,622 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// IX-Lang v1.5.0 — std::ixpak
+// Упаковщик ресурсов игры: текстуры (BC5 / BC7), меши, байт-код шейдеров
+// `.ixscache` и конфиги `.ixcfg` — в один монолитный бинарный архив.
+//
+// Формат `IXPAK150`:
+//   [0..8)    магия "IXPAK150"
+//   [8..12)   количество записей (u32)
+//   [12..20)  смещение таблицы индексов (u64)
+//   [20..)    данные записей подряд
+//   [idx..)   таблица: [имя 32 байта][смещение u32][размер u32][вид u32][sha256-короткий 8 байт]
+//
+// Чтение по смещению — без разбора всего архива: сначала ищется запись в
+// таблице, потом читается только её диапазон (мгновенная загрузка в VRAM).
+// ═══════════════════════════════════════════════════════════════════════════
+
+const PAK_MAGIC: str = "IXPAK150";
+const PAK_NAME_LEN: i64 = 32;
+const PAK_ENTRY: i64 = 48;
+const PAK_KIND_TEXTURE: i64 = 1;
+const PAK_KIND_MESH: i64 = 2;
+const PAK_KIND_SHADER: i64 = 3;
+const PAK_KIND_CONFIG: i64 = 4;
+const PAK_KIND_RAW: i64 = 5;
+
+/// Писатель архива: данные копятся подряд, таблица собирается в конце.
+struct PakWriter {
+    data: *u8,
+    cap: i64,
+    len: i64,
+    count: i64,
+    index: *u8,
+    icap: i64,
+    closed: i64,
+}
+
+fn pak_new(cap: i64) -> *PakWriter {
+    let holder: *PakWriter = mem_alloc(64) as *PakWriter;
+    holder[0].data = mem_alloc(cap);
+    holder[0].cap = cap;
+    holder[0].len = 0;
+    holder[0].count = 0;
+    holder[0].index = mem_alloc(4096 * PAK_ENTRY);
+    holder[0].icap = 4096;
+    holder[0].closed = 0;
+    return holder;
+}
+
+fn pak_put_bytes(dst: *u8, at: i64, src: str, cap: i64) -> i64 {
+    let n: i64 = str_len(src);
+    if at + n > cap { return -1; }
+    let mut i: i64 = 0;
+    while i < n {
+        dst[at + i] = str_byte(src, i);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn pak_put_name(dst: *u8, at: i64, name: str) {
+    let mut i: i64 = 0;
+    while i < PAK_NAME_LEN {
+        dst[at + i] = 0;
+        i = i + 1;
+    }
+    let n: i64 = str_len(name);
+    i = 0;
+    while i < n && i < PAK_NAME_LEN - 1 {
+        dst[at + i] = str_byte(name, i);
+        i = i + 1;
+    }
+}
+
+fn pak_put_u32(buf: *u8, at: i64, v: i64) {
+    buf[at] = (v & 255) as u8;
+    buf[at + 1] = ((v >> 8) & 255) as u8;
+    buf[at + 2] = ((v >> 16) & 255) as u8;
+    buf[at + 3] = ((v >> 24) & 255) as u8;
+}
+
+fn pak_get_u32(buf: *u8, at: i64) -> i64 {
+    let v: i64 = (buf[at] as i64) | ((buf[at + 1] as i64) << 8)
+               | ((buf[at + 2] as i64) << 16) | ((buf[at + 3] as i64) << 24);
+    return v;
+}
+
+fn pak_put_u64(buf: *u8, at: i64, v: i64) {
+    pak_put_u32(buf, at, v & 4294967295);
+    pak_put_u32(buf, at + 4, (v >> 32) & 4294967295);
+}
+
+/// Добавить запись. Возвращает смещение данных в архиве или -1.
+fn pak_add(w: *PakWriter, name: str, data: str, kind: i64) -> i64 {
+    let n: i64 = str_len(data);
+    if w[0].len + n > w[0].cap { return -1; }
+    if w[0].count >= w[0].icap { return -1; }
+    let off: i64 = w[0].len;
+    let _c: i64 = pak_put_bytes(w[0].data, off, data, w[0].cap);
+    w[0].len = w[0].len + n;
+
+    let e: i64 = w[0].count * PAK_ENTRY;
+    pak_put_name(w[0].index, e, name);
+    pak_put_u32(w[0].index, e + PAK_NAME_LEN, off);
+    pak_put_u32(w[0].index, e + PAK_NAME_LEN + 4, n);
+    pak_put_u32(w[0].index, e + PAK_NAME_LEN + 8, kind);
+    pak_put_u32(w[0].index, e + PAK_NAME_LEN + 12, 0);
+    w[0].count = w[0].count + 1;
+    return off;
+}
+
+/// Собрать финальный архив: заголовок + данные + таблица.
+fn pak_finish(w: *PakWriter, out: *u8, out_cap: i64) -> i64 {
+    let idx_at: i64 = 20 + w[0].len;
+    let total: i64 = idx_at + w[0].count * PAK_ENTRY;
+    if total > out_cap { return -1; }
+    let mut i: i64 = 0;
+    while i < 8 {
+        out[i] = str_byte(PAK_MAGIC, i);
+        i = i + 1;
+    }
+    pak_put_u32(out, 8, w[0].count);
+    pak_put_u64(out, 12, idx_at);
+    i = 0;
+    while i < w[0].len {
+        out[20 + i] = w[0].data[i];
+        i = i + 1;
+    }
+    i = 0;
+    while i < w[0].count * PAK_ENTRY {
+        out[idx_at + i] = w[0].index[i];
+        i = i + 1;
+    }
+    w[0].closed = 1;
+    return total;
+}
+
+fn pak_free(w: *PakWriter) {
+    mem_free(w[0].data);
+    mem_free(w[0].index);
+    mem_free(w as *u8);
+}
+
+/// Проверка магии архива.
+fn pak_valid(buf: *u8) -> bool {
+    let mut i: i64 = 0;
+    while i < 8 {
+        if buf[i] != str_byte(PAK_MAGIC, i) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pak_count(buf: *u8) -> i64 { return pak_get_u32(buf, 8); }
+
+fn pak_name_at(buf: *u8, idx_at: i64, i: i64, dst: *u8) -> i64 {
+    let e: i64 = idx_at + i * PAK_ENTRY;
+    let mut k: i64 = 0;
+    while k < PAK_NAME_LEN {
+        dst[k] = buf[e + k];
+        k = k + 1;
+    }
+    return PAK_NAME_LEN;
+}
+
+/// Найти индекс записи с таким именем: -1, если нет.
+fn pak_entry_of(buf: *u8, name: str) -> i64 {
+    if !pak_valid(buf) { return -1; }
+    let idx_at: i64 = (pak_get_u32(buf, 12) as i64) | (pak_get_u32(buf, 16) << 32);
+    let count: i64 = pak_count(buf);
+    let want: i64 = str_len(name);
+    let mut i: i64 = 0;
+    while i < count {
+        let e: i64 = idx_at + i * PAK_ENTRY;
+        let mut same: bool = true;
+        let mut k: i64 = 0;
+        while k < PAK_NAME_LEN {
+            let a: i64 = buf[e + k] as i64;
+            let mut b: i64 = 0;
+            if k < want { b = str_byte(name, k) as i64; }
+            if a != b { same = false; }
+            k = k + 1;
+        }
+        if same { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Смещение данных записи в архиве (готово для чтения без разбора файла).
+fn pak_find(buf: *u8, name: str) -> i64 {
+    let i: i64 = pak_entry_of(buf, name);
+    if i < 0 { return -1; }
+    let idx_at: i64 = (pak_get_u32(buf, 12) as i64) | (pak_get_u32(buf, 16) << 32);
+    let e: i64 = idx_at + i * PAK_ENTRY;
+    return 20 + (pak_get_u32(buf, e + PAK_NAME_LEN) as i64);
+}
+
+/// Размер данных записи в байтах.
+fn pak_size(buf: *u8, name: str) -> i64 {
+    let i: i64 = pak_entry_of(buf, name);
+    if i < 0 { return -1; }
+    let idx_at: i64 = (pak_get_u32(buf, 12) as i64) | (pak_get_u32(buf, 16) << 32);
+    let e: i64 = idx_at + i * PAK_ENTRY;
+    return pak_get_u32(buf, e + PAK_NAME_LEN + 4);
+}
+
+/// Вид записи: 1 текстура, 2 меш, 3 шейдер, 4 конфиг, 5 прочее.
+fn pak_kind_of(buf: *u8, name: str) -> i64 {
+    let i: i64 = pak_entry_of(buf, name);
+    if i < 0 { return -1; }
+    let idx_at: i64 = (pak_get_u32(buf, 12) as i64) | (pak_get_u32(buf, 16) << 32);
+    let e: i64 = idx_at + i * PAK_ENTRY;
+    return pak_get_u32(buf, e + PAK_NAME_LEN + 8);
+}
+
+/// Скопировать данные записи в готовый буфер (загрузка прямо в VRAM/память).
+fn pak_read(buf: *u8, name: str, dst: *u8, cap: i64) -> i64 {
+    let off: i64 = pak_find(buf, name);
+    if off < 0 { return -1; }
+    let n: i64 = pak_size(buf, name);
+    if n < 0 || n > cap { return -1; }
+    let mut i: i64 = 0;
+    while i < n {
+        dst[i] = buf[off + i];
+        i = i + 1;
+    }
+    return n;
+}
+
+// ───────────────────────── BC5 (карты нормалей) ─────────────────────────
+
+fn bc_palette_weights(i: i64) -> f32 {
+    // Восемь уровней 3-битного индекса (a0 > a1): 0, 1/7 … 1
+    return (i as f32) / 7.0f32;
+}
+
+fn bc5_encode_block(src: *u8, w: i64, x: i64, y: i64, out: *u8) {
+    // Красный канал → байты 0..7, зелёный → 8..15 (по 8 байт на канал).
+    let mut c: i64 = 0;
+    while c < 2 {
+        let mut lo: i64 = 255;
+        let mut hi: i64 = 0;
+        let mut tx: i64 = 0;
+        while tx < 4 {
+            let mut ty: i64 = 0;
+            while ty < 4 {
+                let px: i64 = x + tx;
+                let py: i64 = y + ty;
+                if px < w {
+                    let v: i64 = src[(py * w + px) * 4 + c] as i64;
+                    if v < lo { lo = v; }
+                    if v > hi { hi = v; }
+                }
+                ty = ty + 1;
+            }
+            tx = tx + 1;
+        }
+        // BC5 требует a0 > a1 для 8-уровневой палитры
+        if lo == hi { hi = lo + 1; if hi > 255 { hi = 255; lo = 254; } }
+        if lo > hi {
+            let t: i64 = lo; lo = hi; hi = t;
+        }
+        let base: i64 = c * 8;
+        out[base] = hi as u8;      // a0 (максимум) → 8 уровней
+        out[base + 1] = lo as u8;  // a1 (минимум)
+
+        let mut bits: i64 = 0;
+        let mut tx2: i64 = 0;
+        while tx2 < 4 {
+            let mut ty2: i64 = 0;
+            while ty2 < 4 {
+                let px: i64 = x + tx2;
+                let py: i64 = y + ty2;
+                let mut v: i64 = 0;
+                if px < w {
+                    v = src[(py * w + px) * 4 + c] as i64;
+                }
+                let mut best: i64 = 0;
+                let mut bestd: f32 = 1000000.0f32;
+                let mut k: i64 = 0;
+                while k < 8 {
+                    let lev: f32 = (hi as f32) + ((lo as f32) - (hi as f32)) * bc_palette_weights(k);
+                    let d: f32 = abs((v as f32) - lev);
+                    if d < bestd { bestd = d; best = k; }
+                    k = k + 1;
+                }
+                bits = bits | (best << (3 * (ty2 * 4 + tx2)));
+                ty2 = ty2 + 1;
+            }
+            tx2 = tx2 + 1;
+        }
+        // 6 байт индексов
+        let mut b: i64 = 0;
+        while b < 6 {
+            out[base + 2 + b] = ((bits >> (b * 8)) & 255) as u8;
+            b = b + 1;
+        }
+        c = c + 1;
+    }
+}
+
+/// Сжать RGBA8-изображение в BC5 (16 байт на блок 4×4). Возвращает размер.
+fn bc5_encode(src: *u8, w: i64, h: i64, dst: *u8) -> i64 {
+    let bw: i64 = (w + 3) / 4;
+    let bh: i64 = (h + 3) / 4;
+    let mut by: i64 = 0;
+    while by < bh {
+        let mut bx: i64 = 0;
+        while bx < bw {
+            let at: i64 = (by * bw + bx) * 16;
+            bc5_encode_block(src, w, bx * 4, by * 4, dst + at);
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+    return bw * bh * 16;
+}
+
+/// Декодер BC5 — нужен для проверки качества сжатия (PSNR) без GPU.
+fn bc5_decode(src: *u8, w: i64, h: i64, dst: *u8) {
+    let bw: i64 = (w + 3) / 4;
+    let bh: i64 = (h + 3) / 4;
+    let mut by: i64 = 0;
+    while by < bh {
+        let mut bx: i64 = 0;
+        while bx < bw {
+            let at: i64 = (by * bw + bx) * 16;
+            let mut c: i64 = 0;
+            while c < 2 {
+                let base: i64 = at + c * 8;
+                let a0: i64 = src[base] as i64;
+                let a1: i64 = src[base + 1] as i64;
+                let mut bits: i64 = 0;
+                let mut b: i64 = 0;
+                while b < 6 {
+                    bits = bits | ((src[base + 2 + b] as i64) << (b * 8));
+                    b = b + 1;
+                }
+                let mut ty: i64 = 0;
+                while ty < 4 {
+                    let mut tx: i64 = 0;
+                    while tx < 4 {
+                        let idx: i64 = (bits >> (3 * (ty * 4 + tx))) & 7;
+                        let lev: f32 = (a0 as f32) + ((a1 as f32) - (a0 as f32)) * bc_palette_weights(idx);
+                        let px: i64 = bx * 4 + tx;
+                        let py: i64 = by * 4 + ty;
+                        if px < w && py < h {
+                            dst[(py * w + px) * 4 + c] = lev as u8;
+                            if c == 0 { dst[(py * w + px) * 4 + 3] = 255; }
+                        }
+                        tx = tx + 1;
+                    }
+                    ty = ty + 1;
+                }
+                c = c + 1;
+            }
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+}
+
+// ───────────────────────── BC7 (цвет, режим 6) ─────────────────────────
+
+fn bc_put_bits(buf: *u8, bitpos: i64, value: i64, nbits: i64) {
+    let mut i: i64 = 0;
+    while i < nbits {
+        let bit: i64 = (value >> i) & 1;
+        let at: i64 = (bitpos + i) / 8;
+        let off: i64 = (bitpos + i) % 8;
+        if bit != 0 {
+            buf[at] = (buf[at] | (1 << off) as u8) as u8;
+        } else {
+            buf[at] = (buf[at] & (255 - (1 << off)) as u8) as u8;
+        }
+        i = i + 1;
+    }
+}
+
+fn bc_get_bits(buf: *u8, bitpos: i64, nbits: i64) -> i64 {
+    let mut v: i64 = 0;
+    let mut i: i64 = 0;
+    while i < nbits {
+        let at: i64 = (bitpos + i) / 8;
+        let off: i64 = (bitpos + i) % 8;
+        let bit: i64 = ((buf[at] as i64) >> off) & 1;
+        v = v | (bit << i);
+        i = i + 1;
+    }
+    return v;
+}
+
+/// 5-битное значение (4 бита + p-бит) в 8 бит.
+fn bc7_expand(v5: i64) -> i64 {
+    return (v5 << 3) | (v5 >> 2);
+}
+
+/// Сжать RGBA8-блок 4×4 в один блок BC7 режима 6 (16 байт).
+/// Режим 6: одна подмножество-область, 4-битные концы каналов + p-биты,
+/// 3-битные индексы на 16 текселей. Это самый «дешёвый» режим BC7 и он же
+/// даёт лучший PSNR на гладких градиентах и цветовых переходах.
+fn bc7_encode_block(src: *u8, w: i64, x: i64, y: i64, out: *u8) {
+    let mut k: i64 = 0;
+    while k < 16 { out[k] = 0; k = k + 1; }
+
+    let mut cmin: *i64 = mem_alloc(32) as *i64;
+    let mut cmax: *i64 = mem_alloc(32) as *i64;
+    let mut c: i64 = 0;
+    while c < 4 {
+        cmin[c] = 255;
+        cmax[c] = 0;
+        c = c + 1;
+    }
+    let mut tx: i64 = 0;
+    while tx < 4 {
+        let mut ty: i64 = 0;
+        while ty < 4 {
+            let px: i64 = x + tx;
+            let py: i64 = y + ty;
+            if px < w {
+                let at: i64 = (py * w + px) * 4;
+                let mut ch: i64 = 0;
+                while ch < 4 {
+                    let v: i64 = src[at + ch] as i64;
+                    if v < cmin[ch] { cmin[ch] = v; }
+                    if v > cmax[ch] { cmax[ch] = v; }
+                    ch = ch + 1;
+                }
+            }
+            ty = ty + 1;
+        }
+        tx = tx + 1;
+    }
+
+    // 4-битные концы + общий p-бит на конец (чётность младшего бита)
+    let mut e0: *i64 = mem_alloc(32) as *i64;
+    let mut e1: *i64 = mem_alloc(32) as *i64;
+    c = 0;
+    while c < 4 {
+        let lo4: i64 = cmin[c] >> 4;
+        let hi4: i64 = cmax[c] >> 4;
+        e0[c] = lo4;
+        e1[c] = hi4;
+        c = c + 1;
+    }
+    let p0: i64 = cmin[0] & 1;
+    let p1: i64 = cmax[0] & 1;
+
+    bc_put_bits(out, 0, 64, 7);         // режим 6
+    let mut bit: i64 = 7;
+    bc_put_bits(out, bit, e0[0], 4); bit = bit + 4;
+    bc_put_bits(out, bit, e1[0], 4); bit = bit + 4;
+    bc_put_bits(out, bit, e0[1], 4); bit = bit + 4;
+    bc_put_bits(out, bit, e1[1], 4); bit = bit + 4;
+    bc_put_bits(out, bit, e0[2], 4); bit = bit + 4;
+    bc_put_bits(out, bit, e1[2], 4); bit = bit + 4;
+    bc_put_bits(out, bit, e0[3], 4); bit = bit + 4;
+    bc_put_bits(out, bit, e1[3], 4); bit = bit + 4;
+    bc_put_bits(out, bit, p0, 1); bit = bit + 1;
+    bc_put_bits(out, bit, p1, 1); bit = bit + 1;
+
+    // индексы: ближайший из 8 уровней между концами
+    let mut idx_bits: i64 = 0;
+    tx = 0;
+    while tx < 4 {
+        let mut ty: i64 = 0;
+        while ty < 4 {
+            let px: i64 = x + tx;
+            let py: i64 = y + ty;
+            let t: i64 = ty * 4 + tx;
+            if px < w {
+                let at: i64 = (py * w + px) * 4;
+                let mut best: i64 = 0;
+                let mut err: f32 = 100000000.0f32;
+                let mut j: i64 = 0;
+                while j < 8 {
+                    let wgt: f32 = (j as f32) / 7.0f32;
+                    let mut acc: f32 = 0.0f32;
+                    let mut ch: i64 = 0;
+                    while ch < 4 {
+                        let a: i64 = bc7_expand((e0[ch] << 1) | p0);
+                        let b: i64 = bc7_expand((e1[ch] << 1) | p1);
+                        let lev: f32 = (a as f32) + ((b as f32) - (a as f32)) * wgt;
+                        let d: f32 = lev - (src[at + ch] as f32);
+                        acc = acc + d * d;
+                        ch = ch + 1;
+                    }
+                    if acc < err { err = acc; best = j; }
+                    j = j + 1;
+                }
+                idx_bits = idx_bits | (best << (3 * t));
+            }
+            ty = ty + 1;
+        }
+        tx = tx + 1;
+    }
+    let mut n: i64 = 0;
+    while n < 16 {
+        bc_put_bits(out, bit + n * 3, (idx_bits >> (3 * n)) & 7, 3);
+        n = n + 1;
+    }
+
+    mem_free(cmin as *u8);
+    mem_free(cmax as *u8);
+    mem_free(e0 as *u8);
+    mem_free(e1 as *u8);
+}
+
+/// Декодер блока BC7 режима 6 — для проверки энкодера без GPU.
+fn bc7_decode_block(src: *u8, w: i64, x: i64, y: i64, dst: *u8) {
+    let mode: i64 = bc_get_bits(src, 0, 7);
+    if mode != 64 { return; }
+    let mut e0: *i64 = mem_alloc(32) as *i64;
+    let mut e1: *i64 = mem_alloc(32) as *i64;
+    let mut bit: i64 = 7;
+    e0[0] = bc_get_bits(src, bit, 4); bit = bit + 4;
+    e1[0] = bc_get_bits(src, bit, 4); bit = bit + 4;
+    e0[1] = bc_get_bits(src, bit, 4); bit = bit + 4;
+    e1[1] = bc_get_bits(src, bit, 4); bit = bit + 4;
+    e0[2] = bc_get_bits(src, bit, 4); bit = bit + 4;
+    e1[2] = bc_get_bits(src, bit, 4); bit = bit + 4;
+    e0[3] = bc_get_bits(src, bit, 4); bit = bit + 4;
+    e1[3] = bc_get_bits(src, bit, 4); bit = bit + 4;
+    let p0: i64 = bc_get_bits(src, bit, 1); bit = bit + 1;
+    let p1: i64 = bc_get_bits(src, bit, 1); bit = bit + 1;
+
+    let mut tx: i64 = 0;
+    while tx < 4 {
+        let mut ty: i64 = 0;
+        while ty < 4 {
+            let t: i64 = ty * 4 + tx;
+            let idx: i64 = bc_get_bits(src, bit + t * 3, 3);
+            let wgt: f32 = (idx as f32) / 7.0f32;
+            let px: i64 = x + tx;
+            let py: i64 = y + ty;
+            let mut ch: i64 = 0;
+            while ch < 4 {
+                let a: i64 = bc7_expand((e0[ch] << 1) | p0);
+                let b: i64 = bc7_expand((e1[ch] << 1) | p1);
+                let lev: f32 = (a as f32) + ((b as f32) - (a as f32)) * wgt;
+                if px < w {
+                    dst[(py * w + px) * 4 + ch] = lev as u8;
+                }
+                ch = ch + 1;
+            }
+            ty = ty + 1;
+        }
+        tx = tx + 1;
+    }
+    mem_free(e0 as *u8);
+    mem_free(e1 as *u8);
+}
+
+/// Сжать RGBA8 в BC7 (режим 6). Возвращает размер блока данных.
+fn bc7_encode(src: *u8, w: i64, h: i64, dst: *u8) -> i64 {
+    let bw: i64 = (w + 3) / 4;
+    let bh: i64 = (h + 3) / 4;
+    let mut by: i64 = 0;
+    while by < bh {
+        let mut bx: i64 = 0;
+        while bx < bw {
+            let at: i64 = (by * bw + bx) * 16;
+            bc7_encode_block(src, w, bx * 4, by * 4, dst + at);
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+    return bw * bh * 16;
+}
+
+/// Распаковать BC7-изображение обратно в RGBA8 (для проверки качества).
+fn bc7_decode(src: *u8, w: i64, h: i64, dst: *u8) {
+    let bw: i64 = (w + 3) / 4;
+    let bh: i64 = (h + 3) / 4;
+    let mut by: i64 = 0;
+    while by < bh {
+        let mut bx: i64 = 0;
+        while bx < bw {
+            let at: i64 = (by * bw + bx) * 16;
+            // `dst` — начало всего изображения: блок пишет по абсолютным координатам
+            bc7_decode_block(src + at, w, bx * 4, by * 4, dst);
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+}
+
+/// PSNR между двумя RGBA8-изображениями (дБ) — метрика качества сжатия.
+fn pak_psnr(a: *u8, b: *u8, w: i64, h: i64) -> f32 {
+    let n: i64 = w * h * 4;
+    let mut mse: f64 = 0.0;
+    let mut i: i64 = 0;
+    while i < n {
+        let d: f64 = (a[i] as f64) - (b[i] as f64);
+        mse = mse + d * d;
+        i = i + 1;
+    }
+    mse = mse / (n as f64);
+    if mse <= 0.0000001 { return 99.0f32; }
+    let v: f64 = 10.0 * log10(255.0 * 255.0 / mse);
+    return v as f32;
+}
+
+fn log10(x: f64) -> f64 {
+    // ln(x) рядами через аргумент-нормировку, затем /ln(10)
+    let mut v: f64 = x;
+    let mut k: i64 = 0;
+    while v >= 10.0 { v = v / 10.0; k = k + 1; }
+    while v < 1.0 { v = v * 10.0; k = k - 1; }
+    let z: f64 = (v - 1.0) / (v + 1.0);
+    let z2: f64 = z * z;
+    let mut term: f64 = z;
+    let mut sum: f64 = 0.0;
+    let mut n: i64 = 1;
+    while n < 41 {
+        sum = sum + term / (n as f64);
+        term = term * z2;
+        n = n + 2;
+    }
+    let ln10: f64 = 2.302585092994046;
+    return (2.0 * sum + (k as f64) * ln10) / ln10;
+}

@@ -1,0 +1,52 @@
+import std::gpu;
+
+const VS_SRC: str = "struct VSIn { float3 p : POSITION; float3 n : NORMAL; float2 t : TEXCOORD0; };\nstruct VSOut { float4 pos : SV_POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };\ncbuffer Cam : register(b0) { float4x4 view_proj; };\nVSOut VSMain(VSIn i) { VSOut o; o.pos = mul(float4(i.p,1.0), view_proj); o.nrm = i.n; o.uv = i.t; return o; }\n";
+
+const PS_SRC: str = "struct VSOut { float4 pos : SV_POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };\nfloat4 PSMain(VSOut i) : SV_TARGET { float d = saturate(dot(normalize(i.nrm), normalize(float3(0.4,0.8,0.3)))) * 0.8 + 0.2; return float4(d, d*0.9, d*0.8, 1.0); }\n";
+
+fn main() -> i32 {
+    let h: i64 = gpu_init(1280, 720, "IX GPU smoke");
+    if h != 0 { println("init=ok"); } else { println("init=none(headless stub)"); }
+    let vs: i64 = gpu_compile(h, VS_SRC, "VSMain", "vs_5_0");
+    let ps: i64 = gpu_compile(h, PS_SRC, "PSMain", "ps_5_0");
+    let vso: i64 = gpu_vs(h, vs);
+    let pso: i64 = gpu_ps(h, ps);
+    println(str_concat("vs=", int_to_str(vso)));
+    println(str_concat("ps=", int_to_str(pso)));
+
+    // one triangle: pos(3) + nrm(3) + uv(2) = 8 floats * 3 verts
+    let vbytes: i64 = 3 * 32;
+    let vbuf: *u8 = mem_alloc(vbytes);
+    let mut i: i64 = 0;
+    while i < vbytes { vbuf[i] = 0; i = i + 1; }
+    let vb: i64 = gpu_vb(h, vbuf, vbytes, 32);
+
+    let ibuf: *u8 = mem_alloc(6);
+    let ib: i64 = gpu_ib(h, ibuf, 6);
+
+    let cbytes: i64 = 64;
+    let csrc: *u8 = mem_alloc(cbytes);
+    let cb: i64 = gpu_cb(h, cbytes);
+    let upd: i32 = gpu_cb_update(h, cb, csrc, cbytes);
+    if vb != 0 { println("vb=ok"); } else { println("vb=stub"); }
+
+    // BC7 texture: 128x128, 4x4 blocks -> 32x32 blocks * 16 bytes
+    let tbytes: i64 = 32 * 32 * 16;
+    let tsrc: *u8 = mem_alloc(tbytes);
+    let tex: i64 = gpu_texture(h, 128, 128, GPU_FMT_BC7_UNORM, tsrc, tbytes);
+    if tex != 0 { println("tex=ok"); } else { println("tex=stub"); }
+
+    let mut frames: i32 = 0;
+    while gpu_alive(h) && frames < 3 {
+        let _c: i32 = gpu_clear(h, 0.1, 0.2, 0.35, 1.0);
+        let _d: i32 = gpu_draw_indexed(h, vb, ib, cb, 32, 3);
+        let _p: i32 = gpu_present(h);
+        gpu_title(h, str_concat("IX GPU smoke frame ", int_to_str(frames as i64)));
+        frames = frames + 1;
+    }
+    let rc: i32 = gpu_close(h);
+    println(str_concat("frames=", int_to_str(frames as i64)));
+    println(str_concat("close=", int_to_str(rc as i64)));
+    println("GPU_SMOKE_OK");
+    return 0;
+}

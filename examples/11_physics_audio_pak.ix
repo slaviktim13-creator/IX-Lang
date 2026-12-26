@@ -1,0 +1,49 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// IX-Lang v1.5.0 — физика + звук + ixpak + профилировщик (без окна)
+// Собирается и на Windows, и на Linux:  ixc 11_physics_audio_pak.ix -o demo
+// ═══════════════════════════════════════════════════════════════════════════
+import "std::physics";
+import "std::audio";
+import "std::ixpak";
+import "std::prof";
+import "std::sha256";
+
+fn main() {
+    // 64 тела падают на землю: шаг по всем ядрам и AVX2
+    let b: PhysBodies = PhysBodies::new(64);
+    let mut i: i64 = 0;
+    while i < 64 {
+        phys_set(b, i, ((i % 8) as f32) * 0.6f32 - 2.0f32, 4.0f32 + (i as f32) * 0.15f32,
+                 ((i / 8) as f32) * 0.6f32 - 2.0f32, 0.3f32, 1.0f32);
+        i = i + 1;
+    }
+    let stat: *ProfStat = prof_stat_new();
+    let mut step: i64 = 0;
+    while step < 300 {
+        let t0: i64 = prof_stat_begin();
+        phys_step_parallel(b, 64, 0.0166667f32, 0.0f32);
+        let _ms: f64 = prof_stat_end(stat, t0);
+        step = step + 1;
+    }
+    println(stat[0].line("физика 300 шагов"));
+    println(str_concat("тел на земле: ", int_to_str(phys_resting(b, 64, 0.0f32))));
+
+    // звук: тон удара + 3D-панорама
+    let tone: *f32 = mem_alloc(4096 * 4) as *f32;
+    audio_make_tone(tone, 4096, 320.0f32, 44100.0f32, 18.0f32);
+    let g: *f32 = mem_alloc(4) as *f32;
+    let p: *f32 = mem_alloc(4) as *f32;
+    audio_spatialize(0.0, 1.5, -4.0, 0.0, 3.0, 0.5, 0.0, 25.0, g, p);
+    println(str_concat("3D-звук: громкость ", str_concat(float_to_str(g[0]),
+        str_concat(", панорама ", float_to_str(p[0])))));
+
+    // ресурсы в один монолит
+    let w: *PakWriter = pak_new(1 << 20);
+    pak_add(w, "mesh/cube.vb", "vertices", PAK_KIND_MESH);
+    pak_add(w, "audio/hit.wav", "RIFF....", PAK_KIND_RAW);
+    let out: *u8 = mem_alloc(1 << 20);
+    let total: i64 = pak_finish(w, out, 1 << 20);
+    println(str_concat("ixpak: ", str_concat(int_to_str(total), " байт")));
+    println(str_concat("смещение mesh/cube.vb: ", int_to_str(pak_find(out, "mesh/cube.vb"))));
+    println(str_concat("sha256 архива: ", sha256_short(str_from_buf(out, 0, total))));
+}

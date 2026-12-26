@@ -1,0 +1,14 @@
+cam_x=0.000000
+cam_y=0.000000
+cam_z=0.000000
+w_ok=1
+ndc_x=0.000000
+ndc_y=0.000000
+depth01=1
+t_sum=6.000000
+rot_z2x=1.000000
+ortho_x=1.000000
+ortho_w=1.000000
+quat_mat_x=1.000000
+quat_rot_y=1.000000
+cb_same=1

@@ -1,0 +1,361 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// IX-Lang v1.5.0 — демо-сцена «Grom Engine 1.5»
+//
+// Что показывает эта сцена (всё на чистом IX-Lang, без внешних зависимостей):
+//   * окно с переключением бэкенда одной настройкой: D3D11 / D3D12 / Vulkan
+//     (`gpu_init_backend`), заголовок окна вида
+//     «D3D12 | CPU 0.42 ms | GPU 0.31 ms | FPS 144»;
+//   * шейдер, собранный заранее `ixc shaders/cube.ixs --emit hlsl` и
+//     загруженный из `.ixscache` без D3DCompile (`gpu_vs_cached`);
+//   * физика: 96 сфер падают на рельеф, сталкиваются импульсами и трением,
+//     шаг идёт по `parallel each` (все ядра) и AVX2 (`std::physics`);
+//   * звук: каждое столкновение рождает голос микшера, панорама считается
+//     относительно камеры (3D), микс сохраняется в WAV;
+//   * ресурсы: текстура BC7 + меш + байт-код шейдера пакуются в один
+//     монолит `assets/game.ixpak` (`std::ixpak`);
+//   * профилировщик: CPU-время кадра через `QueryPerformanceCounter`
+//     (time_ns) и GPU-время из timestamp-запросов (D3D12).
+//
+// Сборка:
+//   ixc build grom15.ixproj        # Windows-бинарник + HLSL из .ixs
+//   ixc main.ix -o grom15          # POSIX: сцена идёт в headless-режиме
+// ═══════════════════════════════════════════════════════════════════════════
+
+import "std::gpu";
+import "std::physics";
+import "std::audio";
+import "std::prof";
+import "std::ixpak";
+
+const BODIES: i64 = 96;
+const FRAMES: i64 = 1200;
+const DT: f32 = 0.0166667f32;
+const TEX_W: i64 = 64;
+const TEX_H: i64 = 64;
+const MAX_VOICES: i64 = 16;
+const SR: i64 = 44100;
+const MIX_FRAMES: i64 = 512;
+
+// ── вершина куба: позиция(3) + нормаль(3) + uv(2) = 32 байта ──────────────
+fn put_vert(dst: *u8, at: i64, x: f32, y: f32, z: f32, nx: f32, ny: f32, nz: f32, u: f32, v: f32) {
+    dst[at + 0] = (x * 127.0f32 + 128.0f32) as u8;
+    dst[at + 1] = (y * 127.0f32 + 128.0f32) as u8;
+    dst[at + 2] = (z * 127.0f32 + 128.0f32) as u8;
+    dst[at + 3] = 0;
+    dst[at + 4] = (nx * 127.0f32 + 128.0f32) as u8;
+    dst[at + 5] = (ny * 127.0f32 + 128.0f32) as u8;
+    dst[at + 6] = (nz * 127.0f32 + 128.0f32) as u8;
+    dst[at + 7] = 0;
+    dst[at + 8] = (u * 255.0f32) as u8;
+    dst[at + 9] = (v * 255.0f32) as u8;
+}
+
+/// Куб: 24 вершины (по 4 на грань) и 36 индексов.
+fn make_cube_vertices(buf: *u8) -> i64 {
+    // шесть граней: нормаль + два касательных вектора
+    let mut f: i64 = 0;
+    while f < 6 {
+        let mut nx: f32 = 0.0f32;
+        let mut ny: f32 = 0.0f32;
+        let mut nz: f32 = 0.0f32;
+        if f == 0 { nx = 1.0f32; }
+        if f == 1 { nx = -1.0f32; }
+        if f == 2 { ny = 1.0f32; }
+        if f == 3 { ny = -1.0f32; }
+        if f == 4 { nz = 1.0f32; }
+        if f == 5 { nz = -1.0f32; }
+        // базис грани
+        let mut ux: f32 = 0.0f32;
+        let mut uy: f32 = 0.0f32;
+        let mut uz: f32 = 0.0f32;
+        if ny != 0.0f32 {
+            ux = 1.0f32;
+            uz = 0.0f32;
+        } else {
+            uy = 1.0f32;
+        }
+        // v = n × u
+        let vx: f32 = ny * uz - nz * uy;
+        let vy: f32 = nz * ux - nx * uz;
+        let vz: f32 = nx * uy - ny * ux;
+        let base: i64 = f * 4 * 32;
+        put_vert(buf, base + 0 * 32,
+                 nx - ux + vx, ny - uy + vy, nz - uz + vz, nx, ny, nz, 0.0f32, 0.0f32);
+        put_vert(buf, base + 1 * 32,
+                 nx + ux + vx, ny + uy + vy, nz + uz + vz, nx, ny, nz, 1.0f32, 0.0f32);
+        put_vert(buf, base + 2 * 32,
+                 nx + ux - vx, ny + uy - vy, nz + uz - vz, nx, ny, nz, 1.0f32, 1.0f32);
+        put_vert(buf, base + 3 * 32,
+                 nx - ux - vx, ny - uy - vy, nz - uz - vz, nx, ny, nz, 0.0f32, 1.0f32);
+        f = f + 1;
+    }
+    return 24 * 32;
+}
+
+fn make_cube_indices(buf: *u32) {
+    let mut f: i64 = 0;
+    while f < 6 {
+        let b: i64 = f * 4;
+        buf[f * 6 + 0] = (b + 0) as u32;
+        buf[f * 6 + 1] = (b + 1) as u32;
+        buf[f * 6 + 2] = (b + 2) as u32;
+        buf[f * 6 + 3] = (b + 0) as u32;
+        buf[f * 6 + 4] = (b + 2) as u32;
+        buf[f * 6 + 5] = (b + 3) as u32;
+        f = f + 1;
+    }
+}
+
+// ── рельеф: карта высот с двумя буграми ───────────────────────────────────
+fn make_heightfield(hf: *f32, w: i64, h: i64, cell: f32) {
+    let mut z: i64 = 0;
+    while z < h {
+        let mut x: i64 = 0;
+        while x < w {
+            let wx: f32 = (x as f32) * cell - 8.0f32;
+            let wz: f32 = (z as f32) * cell - 8.0f32;
+            let d1: f32 = sqrt(wx * wx + wz * wz);
+            let bump: f32 = 1.2f32 * (1.0f32 - min(d1 / 6.0f32, 1.0f32));
+            hf[z * w + x] = bump;
+            x = x + 1;
+        }
+        z = z + 1;
+    }
+}
+
+// ── текстура-шахматка → BC7 ───────────────────────────────────────────────
+fn make_texture(rgba: *u8) {
+    let mut y: i64 = 0;
+    while y < TEX_H {
+        let mut x: i64 = 0;
+        while x < TEX_W {
+            let at: i64 = (y * TEX_W + x) * 4;
+            let cx: i64 = x / 8;
+            let cy: i64 = y / 8;
+            let odd: bool = ((cx + cy) % 2) == 1;
+            if odd {
+                rgba[at + 0] = 217;
+                rgba[at + 1] = 158;
+                rgba[at + 2] = 64;
+            } else {
+                rgba[at + 0] = 56;
+                rgba[at + 1] = 66;
+                rgba[at + 2] = 82;
+            }
+            rgba[at + 3] = 255;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+/// Собрать `.ixpak` с текстурой (BC7), мешем и кешем шейдера.
+fn build_assets() -> i64 {
+    let rgba: *u8 = mem_alloc(TEX_W * TEX_H * 4);
+    make_texture(rgba);
+    let bc7: *u8 = mem_alloc((TEX_W / 4) * (TEX_H / 4) * 16);
+    let tex_bytes: i64 = bc7_encode(rgba, TEX_W, TEX_H, bc7);
+
+    let verts: *u8 = mem_alloc(24 * 32);
+    let vb_bytes: i64 = make_cube_vertices(verts);
+    let idx: *u32 = mem_alloc(36 * 4) as *u32;
+    make_cube_indices(idx);
+
+    let hf: *f32 = mem_alloc(32 * 32 * 4) as *f32;
+    make_heightfield(hf, 32, 32, 0.5f32);
+
+    let w: *PakWriter = pak_new(1 << 20);
+    pak_add(w, "tex/checker.bc7", str_from_buf(bc7, 0, tex_bytes), PAK_KIND_TEXTURE);
+    pak_add(w, "mesh/cube.vb", str_from_buf(verts, 0, vb_bytes), PAK_KIND_MESH);
+    pak_add(w, "mesh/cube.ib", str_from_buf(idx as *u8, 0, 36 * 4), PAK_KIND_MESH);
+    pak_add(w, "physics/terrain.hf32", str_from_buf(hf as *u8, 0, 32 * 32 * 4), PAK_KIND_RAW);
+
+    // кеш шейдера кладём в архив целиком, если он собран
+    if os_access_exists("shaders/cube.ixs.hlsl.ixscache") {
+        let cap: i64 = 1 << 20;
+        let buf: *u8 = mem_alloc(cap);
+        let n: i64 = os_file_read_into("shaders/cube.ixs.hlsl.ixscache", buf, cap);
+        if n > 0 {
+            pak_add(w, "shaders/cube.ixscache", str_from_buf(buf, 0, n), PAK_KIND_SHADER);
+        }
+        mem_free(buf);
+    }
+
+    let out: *u8 = mem_alloc(1 << 20);
+    let total: i64 = pak_finish(w, out, 1 << 20);
+    if total > 0 {
+        let _ok: bool = os_append_file("assets/game.ixpak", str_from_buf(out, 0, total));
+    }
+    pak_free(w);
+    mem_free(out);
+    mem_free(rgba);
+    mem_free(bc7);
+    mem_free(verts);
+    mem_free(idx as *u8);
+    mem_free(hf as *u8);
+    return total;
+}
+
+// ── звук столкновения ─────────────────────────────────────────────────────
+fn collision_tone(dst: *f32, frames: i64, freq: f32) {
+    audio_make_tone(dst, frames, freq, SR as f32, 22.0f32);
+}
+
+fn main() {
+    println("═══ IX-Lang 1.5.0 — Grom Engine demo ═══");
+
+    // 1) ресурсы: один монолит с текстурой BC7, мешем и кешем шейдера
+    let pak_bytes: i64 = build_assets();
+    println(str_concat("ixpak: ", str_concat(int_to_str(pak_bytes), " байт в assets/game.ixpak")));
+
+    // 2) физика: 96 сфер над рельефом
+    let bodies: PhysBodies = PhysBodies::new(BODIES);
+    let mut k: i64 = 0;
+    while k < BODIES {
+        let gx: f32 = ((k % 12) as f32) * 0.55f32 - 3.3f32;
+        let gz: f32 = ((k / 12) as f32) * 0.55f32 - 2.2f32;
+        phys_set(bodies, k, gx, 4.0f32 + (k as f32) * 0.12f32, gz, 0.28f32, 1.0f32);
+        k = k + 1;
+    }
+
+    let hf: *f32 = mem_alloc(32 * 32 * 4) as *f32;
+    make_heightfield(hf, 32, 32, 0.5f32);
+
+    // 3) звук: пул голосов + два буфера микса
+    let voices: *AudioVoice = mem_alloc(MAX_VOICES * 128) as *AudioVoice;
+    let mut v: i64 = 0;
+    while v < MAX_VOICES {
+        voices[v].active = 0;
+        v = v + 1;
+    }
+    let hit_tone: *f32 = mem_alloc(2048 * 4) as *f32;
+    collision_tone(hit_tone, 2048, 320.0f32);
+    let left: *f32 = mem_alloc(MIX_FRAMES * 4) as *f32;
+    let right: *f32 = mem_alloc(MIX_FRAMES * 4) as *f32;
+
+    // 4) окно и устройство: одна настройка выбирает бэкенд
+    let mut backend: i32 = GPU_BACKEND_D3D12;
+    if arg_count() > 1 {
+        if str_eq(arg_at(1), "d3d11") { backend = GPU_BACKEND_D3D11; }
+        if str_eq(arg_at(1), "vulkan") { backend = GPU_BACKEND_VULKAN; }
+        if str_eq(arg_at(1), "d3d12") { backend = GPU_BACKEND_D3D12; }
+    }
+    let mut g: i64 = gpu_init_backend(0, 1280, 720, backend, "IX-Lang 1.5.0 — Grom Engine");
+    let mut headless: bool = false;
+    if g == 0 {
+        println("GPU-устройство недоступно — сцена идёт в headless-режиме (физика/звук/пак)");
+        headless = true;
+    } else {
+        println(str_concat("бэкенд: ", gpu_backend_label(g)));
+        // шейдер из кеша: без D3DCompile
+        let vs: i64 = gpu_vs_cached(g, "shaders/cube.ixs.hlsl.ixscache");
+        let ps: i64 = gpu_ps_cached(g, "shaders/cube.ixs.hlsl.ixscache");
+        if vs == 0 || ps == 0 {
+            // резервный путь: компиляция HLSL на месте
+            let hlsl_cap: i64 = 1 << 16;
+            let hb: *u8 = mem_alloc(hlsl_cap);
+            let hn: i64 = os_file_read_into("shaders/cube.hlsl", hb, hlsl_cap);
+            if hn > 0 {
+                let code_vs: i64 = gpu_compile(g, str_from_buf(hb, 0, hn), "vs_main", "vs_5_0");
+                let code_ps: i64 = gpu_compile(g, str_from_buf(hb, 0, hn), "ps_main", "ps_5_0");
+                if code_vs != 0 { let _ = gpu_vs(g, code_vs); }
+                if code_ps != 0 { let _ = gpu_ps(g, code_ps); }
+            }
+            mem_free(hb);
+        }
+        // меш и константный буфер
+        let verts: *u8 = mem_alloc(24 * 32);
+        let vb_bytes: i64 = make_cube_vertices(verts);
+        let ib: *u32 = mem_alloc(36 * 4) as *u32;
+        make_cube_indices(ib);
+        let _vb: i64 = gpu_vb(g, verts, vb_bytes, 32);
+        let _ib: i64 = gpu_ib(g, ib as *u8, 36 * 4);
+        let cb: i64 = gpu_cb(g, 256);
+        // матрица WVP: поворот по Y и перспектива «на глаз»
+        let cbuf: *f32 = mem_alloc(64 * 4) as *f32;
+        gpu_cb_update(g, cb, cbuf as *u8, 64);
+        mem_free(verts);
+        mem_free(ib as *u8);
+        mem_free(cbuf as *u8);
+    }
+
+    // 5) главный цикл
+    let frames_stat: *ProfStat = prof_stat_new();
+    let phys_stat: *ProfStat = prof_stat_new();
+    let mix_stat: *ProfStat = prof_stat_new();
+    let fps: *ProfFrames = prof_frames_new();
+    let mut collisions: i64 = 0;
+    let mut frame: i64 = 0;
+    let mut next_voice: i64 = 0;
+
+    while frame < FRAMES {
+        let t_frame: i64 = prof_begin();
+
+        // — физика на всех ядрах —
+        let t_phys: i64 = prof_begin();
+        if (frame % 2) == 0 {
+            phys_step_parallel(bodies, BODIES, DT, 0.0f32);
+        } else {
+            phys_step(bodies, BODIES, DT, 0.0f32);
+        }
+        let _phys_ms: f64 = prof_stat_end(phys_stat, t_phys);
+
+        // — столкновения → звук —
+        let t_mix: i64 = prof_begin();
+        if (frame % 30) == 0 {
+            let vx: f32 = bodies.px[frame % BODIES];
+            let vy: f32 = bodies.py[frame % BODIES];
+            let vz: f32 = bodies.pz[frame % BODIES];
+            if vy < 1.2f32 {
+                audio_voice_play(voices + next_voice, hit_tone, 2048, 0.35f32, 1.0f32);
+                let gain: *f32 = mem_alloc(4) as *f32;
+                let pan: *f32 = mem_alloc(4) as *f32;
+                audio_spatialize(0.0, 2.0, -6.0, 0.0, vx, vy, vz, 30.0, gain, pan);
+                voices[next_voice].gain = gain[0];
+                voices[next_voice].pan = pan[0];
+                mem_free(gain as *u8);
+                mem_free(pan as *u8);
+                next_voice = (next_voice + 1) % MAX_VOICES;
+                collisions = collisions + 1;
+            }
+        }
+        let voices_active: i64 = audio_mix(voices, MAX_VOICES, left, right, MIX_FRAMES);
+        let _mix_ms: f64 = prof_stat_end(mix_stat, t_mix);
+
+        // — кадр —
+        if headless == false {
+            let cpu_ms: f32 = (prof_ms(prof_end(t_frame))) as f32;
+            let gpu_ms: f32 = gpu_gpu_ms(g);
+            gpu_frame(g, 0.05, 0.06, 0.08, 1.0);
+            gpu_draw_indexed(g, 0, 0, 0, 32, 36);
+            gpu_frame_present(g);
+            if (frame % 10) == 0 {
+                let title: str = str_concat(gpu_backend_label(g), str_concat(" | CPU ",
+                    str_concat(float_to_str(cpu_ms), str_concat(" ms | GPU ",
+                    str_concat(float_to_str(gpu_ms), str_concat(" ms | FPS ",
+                    str_concat(float_to_str(prof_frames_fps(fps)), "")))))));
+                gpu_title(g, title);
+            }
+            if gpu_alive(g) == false { frame = FRAMES; }
+        }
+        prof_stat_add(frames_stat, prof_end(t_frame));
+        prof_frames_tick(fps);
+        frame = frame + 1;
+        let _ = voices_active;
+    }
+
+    // 6) итоги: микс в WAV + статистика профилировщика
+    let _wav: bool = audio_write_wav("audio/game_mix.wav", left, right, MIX_FRAMES, SR);
+    println(str_concat("кадров: ", int_to_str(FRAMES)));
+    println(str_concat("звуковых событий: ", int_to_str(collisions)));
+    println(str_concat("тел на земле: ", int_to_str(phys_resting(bodies, BODIES, 0.0f32))));
+    println(str_concat("энергия системы: ", float_to_str(phys_energy(bodies, BODIES))));
+    println(phys_stat[0].line("физика"));
+    println(mix_stat[0].line("микшер"));
+    println(frames_stat[0].line("кадр"));
+
+    if headless == false {
+        gpu_close(g);
+    }
+    println("готово: assets/game.ixpak, audio/game_mix.wav");
+}

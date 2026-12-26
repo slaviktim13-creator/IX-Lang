@@ -1,0 +1,30 @@
+// Typed channels + spawn/join across every logical core.
+import std::thread;
+
+fn worker_sum(base: i64) -> i64 {
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while i < 1000 {
+        acc = acc + base + i;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() -> i32 {
+    println(str_concat("cores=", int_to_str(thread_count() as i64)));
+    let h1 = spawn worker_sum(1);
+    let h2 = spawn worker_sum(100);
+    let r1: i64 = h1.join();
+    let r2: i64 = h2.join();
+    println(str_concat("r1=", int_to_str(r1)));
+    println(str_concat("r2=", int_to_str(r2)));
+
+    let ch: chan<i64> = chan<i64>();
+    let chf: chan<f32> = chan<f32>();
+    send(ch, 4242);
+    send(chf, 6.25);
+    println(str_concat("chan_i=", int_to_str(ch.recv())));
+    println(str_concat("chan_f=", float_to_str(chf.recv())));
+    return 0;
+}

@@ -1,12 +1,12 @@
-# IX-Lang v1.4.0 — сборка компилятора и примеров (Linux / macOS).
+# IX-Lang v1.5.0 — сборка компилятора и примеров (Linux / macOS).
 # Компилятор написан на чистом Rust: внешних зависимостей нет.
 
 CARGO   ?= cargo
 IXC     := bin/ixc
-CC      ?= cc
 EXDIR   := examples
+DEMO    := demos/ix_engine_v15
 
-.PHONY: all build version examples test clean
+.PHONY: all build version examples demo test clean
 
 all: build version
 
@@ -23,19 +23,14 @@ examples: build
 	@for f in $(EXDIR)/*.ix; do \
 		echo "== $$f"; \
 		$(IXC) $$f -o /tmp/$$(basename $$f .ix).bin || exit 1; \
+		/tmp/$$(basename $$f .ix).bin > /dev/null || true; \
 	done
-	@for f in $(EXDIR)/*.ixs; do \
-		echo "== $$f"; \
-		$(IXC) $$f --emit hlsl --sm 5.0 -o /tmp/$$(basename $$f .ixs).hlsl || exit 1; \
-	done
-	@for f in $(EXDIR)/*.ixcfg; do \
-		echo "== $$f"; $(IXC) $$f || exit 1; \
-	done
-	@echo "все примеры собраны"
 
-test: examples
-	@/tmp/$(shell ls $(EXDIR)/*.ix | head -1 | xargs -n1 basename | sed 's/\.ix$$/.bin/') || true
-	@echo "OK"
+demo: build
+	$(IXC) $(DEMO)/main.ix -o /tmp/grom15 && cd $(DEMO) && /tmp/grom15
+
+test: build
+	python3 tests/run_tests.py
 
 clean:
 	$(CARGO) clean

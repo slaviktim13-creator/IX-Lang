@@ -1,0 +1,10 @@
+// Zero-copy config schema test (IX-Lang `.ixcfg`).
+workspace_root: str = "/tmp/ix_ws"
+max_upload_bytes: int(1024..1048576) = 65536
+gamma: float = 2.2
+verbose: bool = false
+
+[render]
+msaa: int(1..8) = 4
+hdr: bool = true
+clear_color: color = #203040

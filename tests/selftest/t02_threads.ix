@@ -1,0 +1,31 @@
+fn heavy(n: i64) -> i64 {
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n { s = s + i * i; i = i + 1; }
+    return s;
+}
+
+fn worker(id: i64) -> f32 {
+    let mut x: f32 = 0.0;
+    let mut i: i64 = 0;
+    while i < 1000 { x = x + 1.0; i = i + 1; }
+    return x + (id as f32);
+}
+
+fn main() -> i32 {
+    println(str_concat("cores=", int_to_str(num_threads())));
+    let h: JoinHandle<i64> = spawn heavy(100000);
+    let g: JoinHandle<f32> = spawn worker(7);
+    let a: i64 = h.join();
+    let b: f32 = g.join();
+    println(str_concat("heavy=", int_to_str(a)));
+    println(str_concat("worker=", float_to_str(b)));
+
+    let ch: chan<i64> = chan<i64>();
+    let ch2: chan<f32> = chan<f32>();
+    send(ch, 1234);
+    send(ch2, 2.5);
+    println(str_concat("recv_i=", int_to_str(ch.recv())));
+    println(str_concat("recv_f=", float_to_str(ch2.recv())));
+    return 0;
+}

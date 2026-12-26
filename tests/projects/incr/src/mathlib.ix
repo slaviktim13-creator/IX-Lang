@@ -1,0 +1,2 @@
+pub fn add_nums(a: i64, b: i64) -> i64 { return a + b; }
+pub fn scale(v: f32, k: f32) -> f32 { return v * k; }

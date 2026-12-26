@@ -1,0 +1,10 @@
+import mathlib;
+import util;
+import gfx::color;
+
+fn main() -> i32 {
+    println(str_concat("sum=", int_to_str(add_nums(20, 22))));
+    println(str_concat("twice=", int_to_str(twice(21))));
+    println(str_concat("rgba=", int_to_str(rgba(1.0, 0.0, 0.5, 1.0) as i64)));
+    return 0;
+}

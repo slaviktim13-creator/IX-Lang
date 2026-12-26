@@ -1,0 +1,6 @@
+[project]
+name = "gfx"
+version = "1.2.0"
+entry = "gfx/color.ix"
+[build]
+type = "lib"

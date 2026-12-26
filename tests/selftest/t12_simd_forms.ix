@@ -1,0 +1,24 @@
+fn main() -> i32 {
+    let p: *f32 = mem_alloc(64) as *f32;
+    let a: f32x4 = v4_splat(2.5);
+    a.store(p);
+    let q: f32x4 = v4_load(p);
+    println(str_concat("v4_splat_load=", float_to_str(q.hsum())));
+    let f: f32x4 = v4_fma(a, a, a);
+    println(str_concat("v4_fma=", float_to_str(f.hsum())));
+    let sq: f32x4 = v4_sqrt(v4(4.0, 9.0, 16.0, 25.0));
+    println(str_concat("v4_sqrt=", float_to_str(sq.hsum())));
+    println(str_concat("v4_get1=", float_to_str(v4_get(v4(4.0, 9.0, 16.0, 25.0), 1))));
+    let w: f32x8 = v8_splat(1.5);
+    println(str_concat("v8_splat=", float_to_str(w.hsum())));
+    println(str_concat("v8_get3=", float_to_str(v8_get(w, 3))));
+    let d: f32 = v4_dot(v4(1.0,2.0,3.0,4.0), v4(1.0,1.0,1.0,1.0));
+    println(str_concat("v4_dot=", float_to_str(d)));
+    let e: f32 = v8_dot(v8(1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0), v8_splat(1.0));
+    println(str_concat("v8_dot=", float_to_str(e)));
+    let s8: f32x8 = v8(1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0);
+    s8.store(p);
+    println(str_concat("v8_store_reload=", float_to_str(v8_load(p).hsum())));
+    mem_free(p as *u8);
+    return 0;
+}

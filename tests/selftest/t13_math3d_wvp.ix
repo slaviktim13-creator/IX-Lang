@@ -1,0 +1,52 @@
+// Column-vector Mat4 pipeline: look_at / perspective / WVP / NDC / cbuffer upload.
+import std::math3d;
+
+fn main() -> i32 {
+    let eye: Vec3 = Vec3::new(0.0, 2.0, -6.0);
+    let view: Mat4 = Mat4::look_at(eye, Vec3::zero(), Vec3::new(0.0, 1.0, 0.0));
+    let proj: Mat4 = Mat4::perspective(1.0472, 16.0 / 9.0, 0.1, 100.0);
+    let wvp: Mat4 = proj.mul(view);
+
+    // camera position maps to the view-space origin
+    let cam: Vec4 = view.mul_vec4(Vec4::new(0.0, 2.0, -6.0, 1.0));
+    println(str_concat("cam_x=", float_to_str(cam.x)));
+    println(str_concat("cam_y=", float_to_str(cam.y)));
+    println(str_concat("cam_z=", float_to_str(cam.z)));
+
+    // the look-at target projects to the centre of the screen
+    let clip: Vec4 = wvp.mul_vec4(Vec4::new(0.0, 0.0, 0.0, 1.0));
+    println(str_concat("w_ok=", int_to_str((clip.w > 6.0) as i64)));
+    println(str_concat("ndc_x=", float_to_str(clip.x / clip.w)));
+    println(str_concat("ndc_y=", float_to_str(clip.y / clip.w)));
+    println(str_concat("depth01=", int_to_str((clip.z / clip.w >= 0.0) as i64)));
+
+    // translation and rotation conventions
+    let t: Mat4 = Mat4::translation(1.0, 2.0, 3.0);
+    let p: Vec4 = t.mul_vec4(Vec4::new(0.0, 0.0, 0.0, 1.0));
+    println(str_concat("t_sum=", float_to_str(p.x + p.y + p.z)));
+    let r: Mat4 = Mat4::rotation_y(1.5707963);
+    let rv: Vec4 = r.mul_vec4(Vec4::new(0.0, 0.0, 1.0, 0.0));
+    println(str_concat("rot_z2x=", float_to_str(rv.x)));
+
+    // orthographic maps the frustum corner to NDC 1
+    let o: Mat4 = Mat4::orthographic(16.0, 9.0, 0.1, 100.0);
+    let oc: Vec4 = o.mul_vec4(Vec4::new(8.0, 4.5, -50.0, 1.0));
+    println(str_concat("ortho_x=", float_to_str(oc.x)));
+    println(str_concat("ortho_w=", float_to_str(oc.w)));
+
+    // quaternion <-> matrix agreement (same rotation three ways)
+    let q: Quat = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), 1.5707963);
+    let qm: Mat4 = q.to_mat4();
+    let qv: Vec4 = qm.mul_vec4(Vec4::new(0.0, 0.0, 1.0, 0.0));
+    println(str_concat("quat_mat_x=", float_to_str(qv.x)));
+    let qz: Quat = Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), 1.5707963);
+    let rz: Vec3 = qz.rotate_vec3(Vec3::new(1.0, 0.0, 0.0));
+    println(str_concat("quat_rot_y=", float_to_str(rz.y)));
+
+    // constant-buffer upload: 16 row-major floats
+    let cb: *f32 = mem_alloc(64) as *f32;
+    wvp.store(cb);
+    println(str_concat("cb_same=", int_to_str((cb[0] == wvp.get(0, 0)) as i64)));
+    mem_free(cb as *u8);
+    return 0;
+}

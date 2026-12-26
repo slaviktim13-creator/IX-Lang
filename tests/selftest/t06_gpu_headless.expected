@@ -1,0 +1,8 @@
+init=none(headless stub)
+vs=0
+ps=0
+vb=stub
+tex=stub
+frames=0
+close=0
+GPU_SMOKE_OK

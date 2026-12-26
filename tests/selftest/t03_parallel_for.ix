@@ -1,0 +1,27 @@
+fn main() -> i32 {
+    let n: i64 = 20000000;
+    let buf: *f64 = mem_alloc(n * 8) as *f64;
+
+    let t0: i64 = time_ns();
+    let mut i: i64 = 0;
+    while i < n { buf[i] = (i as f64) * 0.5; i = i + 1; }
+    let mut serial: f64 = 0.0;
+    i = 0;
+    while i < n { serial = serial + buf[i]; i = i + 1; }
+    let t1: i64 = time_ns();
+
+    let t2: i64 = time_ns();
+    parallel_for(0, n, |j| {
+        buf[j] = (j as f64) * 0.5;
+    });
+    let t3: i64 = time_ns();
+
+    let mut par: f64 = 0.0;
+    i = 0;
+    while i < n { par = par + buf[i]; i = i + 1; }
+
+    println(str_concat("serial_ms=", int_to_str((t1 - t0) / 1000000)));
+    println(str_concat("parallel_ms=", int_to_str((t3 - t2) / 1000000)));
+    println(str_concat("sum_diff=", float_to_str(par - serial)));
+    return 0;
+}

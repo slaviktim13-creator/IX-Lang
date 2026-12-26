@@ -1,0 +1,42 @@
+// Runtime-data SIMD (cannot be constant-folded): f32x8 FMA reduction over a heap buffer.
+fn main() -> i32 {
+    let n: i64 = 8192;
+    let bytes: i64 = n * 4;
+    let a: *f32 = mem_alloc(bytes) as *f32;
+    let mut i: i64 = 0;
+    while i < n {
+        a[i] = (i as f32) * 0.5 - 100.0;
+        i = i + 1;
+    }
+    let mut acc: f32x8 = v8(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut j: i64 = 0;
+    while j + 8 <= n {
+        let v: f32x8 = v8_load(a + j);
+        acc = v8_fma(v, v, acc);       // acc += v*v  (single FMA per lane)
+        j = j + 8;
+    }
+    // effective FLOPs per lane-pair: 2 per FMA, 8 lanes, n/8 iterations
+    let lane_sum: f32 = acc.hsum();
+    let iters: f32 = (n / 8) as f32;
+    let flops: f32 = iters * 16.0;
+    println(str_concat("lane_sum=", float_to_str(lane_sum)));
+    println(str_concat("flops=", float_to_str(flops)));
+
+    // scalar cross-check (sum of squares) proves the SIMD path is exact enough
+    let mut check: f64 = 0.0;
+    let mut k: i64 = 0;
+    while k < n {
+        let d: f64 = (a[k] as f64);
+        check = check + d * d;
+        k = k + 1;
+    }
+    let diff: f64 = check - (lane_sum as f64);
+    let mut adiff: f64 = diff;
+    if adiff < 0.0 {
+        adiff = 0.0 - adiff;
+    }
+    let rel: f64 = adiff / check;
+    println(str_concat("f32_vs_f64_rel_err_ok=", int_to_str((rel < 0.001) as i64)));
+    mem_free(a as *u8);
+    return 0;
+}

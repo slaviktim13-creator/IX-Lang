@@ -1,0 +1,5 @@
+# IX Shell automation test (`.ixsh`)
+echo "ixsh: building"
+fs mkdir build_tmp
+fs write build_tmp/hello.txt "ixsh-ok"
+echo "ixsh: done"

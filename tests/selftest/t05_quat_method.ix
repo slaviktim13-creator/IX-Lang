@@ -1,0 +1,20 @@
+import std::math3d;
+fn main() -> i32 {
+    let q: Quat = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), 1.5707963);
+    let v: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+    let qv: Vec3 = Vec3::new(q.x, q.y, q.z);
+    let c: Vec3 = qv.cross(v);
+    let t: Vec3 = c.scale(2.0);
+    println(str_concat("t=", float_to_str(t.x)));
+    let s1: Vec3 = t.scale(q.w);
+    println(str_concat("s1=", float_to_str(s1.x)));
+    let a1: Vec3 = v.add(s1);
+    println(str_concat("a1=(", str_concat(float_to_str(a1.x), str_concat(",", str_concat(float_to_str(a1.y), str_concat(",", str_concat(float_to_str(a1.z), ")")))))));
+    let c2: Vec3 = qv.cross(t);
+    println(str_concat("c2=(", str_concat(float_to_str(c2.x), str_concat(",", str_concat(float_to_str(c2.y), str_concat(",", str_concat(float_to_str(c2.z), ")")))))));
+    let r: Vec3 = a1.add(c2);
+    println(str_concat("r=(", str_concat(float_to_str(r.x), str_concat(",", str_concat(float_to_str(r.y), str_concat(",", str_concat(float_to_str(r.z), ")")))))));
+    let r2: Vec3 = q.rotate_vec3(v);
+    println(str_concat("r2=(", str_concat(float_to_str(r2.x), str_concat(",", str_concat(float_to_str(r2.y), str_concat(",", str_concat(float_to_str(r2.z), ")")))))));
+    return 0;
+}

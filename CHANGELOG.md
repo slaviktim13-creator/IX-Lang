@@ -1,146 +1,115 @@
-# Журнал изменений IX-Lang
-Полная история компилятора `ixc`: от первого рабочего компилятора (1.0.0) до фундамента игрового движка (1.4.0).
+# Changelog
 
-## 1.4.0 — Native game-engine foundation (2026-12-25)
+## 1.5.0 — игровой релиз: D3D12, Vulkan, физика, звук, ixpak
 
-Фундамент игрового движка: настоящие потоки ОС и типизированные каналы, AVX2/FMA и библиотека 3D-математики, нативный Direct3D 11 с шейдерами SPIR-V, встроенный сборщик пакетов с инкрементальным кешем объектов.
+Шесть столпов нативной игровой базы. Внешних зависимостей по-прежнему ноль.
+Совместимость с 1.4.0 полная: 118 прежних проверок + 23 новых = **141/141**.
 
-### Потоки и параллелизм
-* `spawn f(args) -> JoinHandle<T>` и `.join()` на реальных потоках ОС.
-* Каналы `chan<T>()`, `send`, `.recv()` — MPMC, без ограничения размера, с проверкой типов.
-* `parallel_for(start, end, |i| …)` с кражей работы, пул потоков, атомики, `num_threads`.
-* `std::thread`: `thread_count`, `thread_partition`, флаги ожидания.
+* **`std::gpu`: D3D11 + D3D12 + Vulkan.** `gpu_init_backend(hwnd, w, h, backend, title)`
+  переключает весь конвейер одной настройкой. D3D12: устройство, очередь, FLIP_DISCARD-обмен
+  через `IDXGISwapChain3`, куча RTV, корневой профиль с root-CBV, PSO под
+  `POSITION/NORMAL/TEXCOORD`, барьеры, `Present`, timestamp-запросы для GPU-ms.
+  Vulkan: динамическая загрузка `vulkan-1.dll`, экземпляр + Win32-поверхность,
+  устройство с графической очередью, swapchain, render pass, кадровые и командные
+  буферы, семафоры, полный кадровый цикл acquire→submit→present.
+  `gpu_init_auto` перебирает D3D12 → D3D11 → Vulkan; `gpu_init(w, h, title)` из 1.4.0 сохранён.
+* **`.ixscache`.** SHA-256 исходника и всех `import`-файлов, DXBC/SPIR-V на диск,
+  повторная загрузка 0.036 мс (порог ТЗ — 1 мс), параллельная пачка
+  `ixc shaders a.ixs b.ixs …` (243.63 мс холодная → 3.97 мс из кеша), `--no-cache`.
+  Загрузка DXBC из кеша прямо в устройство: `gpu_shader_cached` / `gpu_vs_cached` / `gpu_ps_cached`.
+* **`extern "C"` FFI.** `#[repr(C)] struct`, `--link ./lib.so` и `--link name`,
+  `str_ptr`, `os_lib_present`, авто-линковка `d3d12/d3dcompiler/xaudio2/avrt/mfplat`.
+* **`std::physics`.** AABB/OBB/Sphere/Capsule/Heightfield, рейкасты и свипы,
+  тела в SoA, шаг по AVX2 (`simd each`) и всем ядрам (`parallel each`), импульсы,
+  трение, пружинно-демпферные стойки. 64 тела × 240 шагов — 1 мс.
+* **`std::audio`.** WAV PCM16 (разбор и запись), микшер до 16 голосов, pitch из
+  оборотов, 3D-панорама относительно слушателя, процедурные удары.
+* **`ixpak` + `std::prof`.** Монолит `IXPAK150` с чтением по смещениям, BC5 и BC7
+  (mode 6) энкодеры с PSNR-метрикой; профилировщик CPU (QueryPerformanceCounter),
+  GPU-таймеры D3D12, строка HUD `CPU … ms | GPU … ms | FPS …`.
+* **Новое:** `std::sha256` (FIPS 180-4), атрибуты `#[repr(C)]`, авто-подстройка
+  ширины целочисленных литеральных выражений, демо `demos/ix_engine_v15/`.
+* **Ограничения:** вывод звука в устройство (WASAPI/XAudio2) и конвейер Vulkan
+  с SPIR-V — 1.5.1; GPU-время в Vulkan-ветке не снимается.
 
-### SIMD и 3D-математика
-* `f32x4`/`f32x8` с `+ - * /`, `.hsum()`, `.dot()`, `.sqrt()`, `v8_fma` → `vfmadd231ps`.
-* `std::math3d`: `Vec3`, `Vec4`, `Quat`, `Mat4` — `perspective`, `look_at`, `rotation_y`.
-* Единые соглашения: векторы-столбцы, все матрицы проверены против `Quat`.
+## 1.4.0 — native game-engine foundation
 
-### GPU и шейдеры
-* `std::gpu`: D3D11 + DXGI swap chain, буферы, текстуры RGBA8/BC5/BC7, сэмплеры, состояния.
-* `D3DCompile` в рантайме через `d3dcompiler_47.dll`.
-* `.ixs` → SPIR-V (`--emit spirv`), модули проверены `spirv-val`.
+Four pillars, all implemented natively (no crates, no runtime dependencies).
 
-### Пакеты
-* Иерархические импорты `std::gpu`, `lib::net`; корни поиска от файла до зависимостей.
-* Кеш объектов по содержимому: неизменённые модули не пересобираются.
-* `ixc graph`, `ixc cache status|clear`, версии зависимостей в `.ixproj`.
+### Pillar 1 — real threading and parallelism
 
-**Расширения файлов:** `.ix`, `.ixh`, `.ixg`, `.ixs`, `.ixproj`, `.ixsh`, `.ixcfg`
+* `spawn f(args…) -> JoinHandle<T>` / `.join()` on genuine OS threads
+  (`pthread_create` on POSIX; `CreateThread` + `WaitForSingleObject` on Windows).
+* Typed channels: `chan<T>()`, `send(ch, v)`, `ch.recv()` — MPMC, unbounded, type-checked.
+* Builtin `parallel_for(start, end, |i| { … })`: dynamic chunk stealing across all logical cores,
+  inline execution below 512 iterations.
+* Persistent worker pool (`ix_pool_dispatch`) used by the auto-parallelizing loop scheduler.
+* Atomics (`atomic_load_i64` / `atomic_store_i64` / `atomic_add_i64`), `yield_now`, `time_ms`, `time_ns`,
+  `num_threads`.
+* `std::thread` façade: `thread_count`, `thread_partition`, `thread_yield`, `thread_wait_flag`,
+  `thread_set_flag`, `thread_clear_flag`, `thread_add_i64`.
 
-## 1.3.5 — Конфигурации нулевого копирования (2026-12-23)
+### Pillar 2 — hardware SIMD and 3D math
 
-Седьмое расширение `.ixcfg` — схемы конфигурации нулевого копирования с проверкой диапазонов и типов, оконные хосты Win32 + Direct2D, `str_from_buf` для двоичных буферов, привязка extern-функций по asm-метке и сборка разделяемых библиотек `--lib`.
+* `f32x4` (SSE) and `f32x8` (AVX2) types with `+ - * /`, scalar broadcast, `.hsum()`, `.dot()`,
+  `.sqrt()`, `.store()`; builtins `v4`, `v8`, `v4_splat`, `v8_splat`, `v4_load`, `v8_load`, `v4_fma`,
+  `v8_fma`, `v4_sqrt`, `v8_sqrt`, `v4_get`, `v8_get`, `v4_dot`, `v8_dot`, `v4_hsum`, `v8_hsum`.
+* Native backend compiles with `-mavx2 -mfma`; `objdump` on any produced binary shows
+  `vfmadd231ps` / `vaddps` / `vhaddps`.
+* `std::simd`: `simd_sum8`, `simd_dot8`, `simd_axpy8`, `simd_len4`, `simd_add8`, `simd_scale4`.
+* `std::math3d`: `Vec3`, `Vec4`, `Quat`, `Mat4` — `perspective`, `orthographic`, `look_at`,
+  `rotation_y`, `translation`, `scaling`, SIMD `mul`, `mul_vec4`, `store`.
+* Matrix conventions unified on column vectors and validated against `Quat` and the `.ixs` emitter
+  (`Mat4::rotation_y` used to rotate opposite to `Quat::from_axis_angle`; `translation`, `look_at`,
+  `perspective` and `orthographic` were row-vector layouts — all corrected).
 
-### `.ixcfg`
-* Схема прямо в файле: `port: int(1024..65535) = 7878`, `gamma: float = 2.2`, `key: color = #203040`.
-* Значения читаются из отображённого файла без разбора в куче — нулевое копирование.
-* Проверка схемы: `ixc app.ixcfg` → `VALID … (N полей, zero-copy schema OK)`.
+### Pillar 3 — native 3D / GPU
 
-### Оконные хосты
-* Win32 + Direct2D: окно, двойная буферизация, плавная перерисовка без мерцания.
-* Откат на чистый GDI, если Direct2D/DirectWrite недоступны.
+* `std::gpu`: D3D11 device + DXGI swap chain on a native Win32 window, `R8G8B8A8_UNORM`, 2 buffers,
+  feature levels 11.1 → 10.0, hardware driver.
+* Vertex/index/constant buffers, `Map`/`Unmap` constant-buffer updates, RGBA8 / BC5 / BC7 textures,
+  32-bit index buffers (`DXGI_FORMAT_R32_UINT`).
+* Auto-created linear/wrap sampler (`D3D11_SAMPLER_DESC`, 52 B) and solid/cull-none rasterizer state.
+* Texture binding: `gpu_bind` (t0 + s0) and `gpu_bind_slot` (t1…t7).
+* `D3DCompile` at runtime through `d3dcompiler_47.dll`; input layout POSITION/NORMAL/TEXCOORD.
+* Autolinked `d3d11`, `dxgi`, `d3dcompiler`, `user32`, `gdi32`, `d2d1`, `dwrite`, … from the MSVC sysroot.
+* `.ixs` compiler extended with **SPIR-V** and SPIR-V assembly targets (`shader/spirv.rs`):
+  every shader in `tests/shaders/` validates with `spirv-val --target-env vulkan1.0`.
+* POSIX stubs keep GPU code compiling and runnable headless.
 
-### Низкий уровень
-* `str_from_buf(ptr, offset, len)` — строка поверх готового буфера, без копирования.
-* Привязка extern по asm-метке: `extern "C" { #[link_name] … }` больше не нужна.
-* `--lib` / `--shared` / `--dll` — разделяемые библиотеки с C-ABI.
+### Pillar 4 — in-compiler package builder
 
-**Расширения файлов:** `.ix`, `.ixh`, `.ixg`, `.ixs`, `.ixproj`, `.ixsh`, `.ixcfg`
+* Hierarchical imports (`std::gpu`, `my_lib::net`), search roots from file dir → project root → `src` →
+  dependency roots (recursive, depth-limited, canonicalised).
+* Per-module translation units with a content-addressed object cache; unchanged modules are not
+  recompiled (`incremental: 6 units (1 rebuilt, 5 cached)`).
+* `.ixproj [dependencies]` with `path` shorthand and version constraints (`1.2.3`, `^`, `~`, `>=`, `x`
+  wildcards) plus readable mismatch errors.
+* `ixc graph` (module graph, search roots, packages, cycles, build order; exit 1 on cycles),
+  `ixc cache status|clear`, `--incremental` / `--no-incremental` / `--cache <dir>`.
+* `[shaders]` build step (.ixs → HLSL) wired into `ixc build project.ixproj`.
 
-## 1.3.0 — Шестое расширение `.ixsh` (2026-12-21)
+### Demo, docs, tests
 
-Автономный минималистичный шелл `ixsh>` и тихое встраивание скриптов в сборку, секция `[scripts]` с хуками `prebuild`/`postbuild`, сетевые команды (`fetch`, `websearch`, `install node.js`), C-ABI `ixsh_exec()` для `.so`/`.dll`.
+* `demos/grom_bench/`: windowed D3D11 lit cube with normal mapping, 60 000 particles on all cores,
+  AVX2 throughput, FPS/threads/GFLOP/s in the window title, `.ixproj` project, `.ixs` shaders.
+* New `docs/` set (getting started, language, threads, SIMD, math3d, GPU, shaders, packages,
+  demo, compatibility) and a rewritten `README.md`.
+* Полная документация по-русски: `README_RU.md`, `docs/ru/справочник.md`,
+  `docs/ru/демо-grom-engine.md`.
+* `tests/run_tests.py`: 118 checks across selftest, compiled, crossbuild, shaders, projects, legacy,
+  demo and CLI groups.
 
-### Два режима `.ixsh`
-* Интерактивный `ixsh>`: `ixc shell` или бинарник с `--shell`, история в `~/.ixsh_history`.
-* Тихий: `import "setup.ixsh";`, секция `[scripts]` или C-ABI `ixsh_exec()` — `silent=true`, на Windows `CREATE_NO_WINDOW`, ни одного всплывающего окна.
+### Fixes
 
-### Команды шелла
-* `echo`, `fs mkdir/read/write/list/copy/del`, `env`, `exec`, `cd`, `pwd`.
-* `fetch <url>`, `websearch <запрос>`, `install node.js`/`three.js`/npm/GitHub-релизов.
-* Сборка самого шелла: ELF64 + `libcurl` на Linux, PE32+ + `WinHTTP` на Windows.
+* Windows backend: float literals compared against `f32` operands are retyped, no more
+  `expected f32, found f64`.
+* `std::thread::thread_wait_flag` used `i64` for `time_ms()` (which returns `f64`).
+* `gpu_rt` sampler/rasterizer state creation contained leftover patch scaffolding.
+* Index buffers use `R32_UINT` (was `R16_UINT`).
 
-### Хуки сборки
-* `[scripts] prebuild`, `postbuild`, `silent` в `.ixproj`.
-* Приоритет флагов CLI `-O0/-O2/-O3` над значением из `.ixproj` исправлен.
-* Расширение VS Code v1.3.0.
+## 1.3.5 and earlier
 
-**Расширения файлов:** `.ix`, `.ixh`, `.ixg`, `.ixs`, `.ixproj`, `.ixsh`
-
-## 1.2.0 — Пять расширений экосистемы (2026-12-18)
-
-Экосистема из пяти расширений: `.ix`, заголовки `.ixh` с include guard и сверкой прототипов, игровой профиль `.ixg` (`--fast-math`, `align64`, `no-bounds`), кроссплатформенные шейдеры `.ixs` (HLSL SM 5.0/6.0 и GLSL 450) и манифест проекта `.ixproj`.
-
-### `.ixh` — заголовки
-* Include guard по каноническому пути + кеш AST: двойного включения не бывает.
-* Прототипы `fn f(x: i32) -> i32;` сверяются с реализацией, расхождение — ошибка `file:line:col`.
-* Отдельная проверка интерфейса: `ixc header.ixh` без `main()`.
-
-### `.ixg` — игровой профиль
-* Автоматически включает `--fast-math`, `IX_ALIGN64` (64-байтовое выравнивание), `no-bounds`.
-* `#pragma GCC ivdep` на горячих циклах, `-funroll-loops`, `-march` уровень AVX2.
-
-### `.ixs` — шейдеры
-* Один исходник → HLSL SM 5.0/6.0 (`--emit hlsl --sm 6.0`) и GLSL 450 (`--emit glsl`).
-* `cbuffer : register(bN)`, `texture2d`/`sampler`, `@vertex`, `@pixel`, `@compute(x,y,z)`, `@loc(N)`.
-* `--split-stages` делит вывод на `.vert.glsl` / `.frag.glsl` с уникальными биндингами.
-
-### `.ixproj` — манифест
-* Секции `[project]`, `[sources]`, `[shaders]`, `[build]`, `[simd]`.
-* `ixc build project.ixproj` собирает мультифайловый проект и все шейдеры разом.
-* Расширение VS Code v1.2.0: подсветка, задачи сборки, диагностика.
-
-**Расширения файлов:** `.ix`, `.ixh`, `.ixg`, `.ixs`, `.ixproj`
-
-## 1.1.0 — Рендер-примитивы и системный слой (2026-12-16)
-
-Векторные 32bpp примитивы рендера (`fill`/`blend` по строкам и прямоугольникам), парсеры памяти с явным порядком байт, системные вызовы `os_*`, `str.len`, `let _ = …`, `#[derive(Clone, Copy)]` для SoA и графическая сборка `--subsystem windows` / `--win-host`.
-
-### Рендер
-* Векторная заливка 32bpp и альфа-смешение строк/прямоугольников: AVX2 на 8 пикселей за шаг.
-* На этом слое построен `IX-TaskManager v2.0` — полноценное окно на IX-Lang.
-
-### Системный слой
-* `os_is_windows`, `os_access_exists`, `os_self_exe`, `os_file_read_into`, `os_dir_open/next/close`, `os_read_mem_rss/hwm`, `os_spawn_wait_ms`.
-* `str_len`, `str_substr`, `str_byte`, `str_to_int`, `str_to_float` — работа со строками без копий.
-* `let _ = expr;` — явно «результат не нужен».
-
-### Сборка под Windows
-* `--subsystem windows` — GUI-бинарник без консольного окна.
-* `--win-host` — готовый оконный хост Win32 с двойной буферизацией.
-
-**Расширения файлов:** `.ix`
-
-## 1.0.0 — Первый компилятор (2026-12-14)
-
-Базовый компилятор `ixc` на чистом Rust без внешних зависимостей: SoA-структуры, арены памяти, `simd each` на AVX2/FMA, `parallel each` на постоянном пуле потоков, бэкенды C11 и Windows MSVC, разделяемые библиотеки `.so`/`.dll`.
-
-### Основы языка
-* `fn main() -> i32`, `let`/`let mut`, `if`/`else`, `while`, `for i in 0..n`, `match`.
-* Типы `i8…i64`, `u8…u64`, `f32`, `f64`, `bool`, `str`, `*T`, `f32x4`, `f32x8`.
-* Структуры, `impl` с методами `self`, статические конструкторы `Type::new`.
-
-### Производительность
-* `soa` — структуры массивов с 64-байтовым выравниванием.
-* `simd each q in tab { … }` — восемь элементов за инструкцию AVX2/FMA.
-* `parallel each q in tab { … }` и `parallel_for(a, b, |i| …)` — все ядра, пул `IxParPool`.
-* `mem_alloc` / `mem_free` — арена, ни сборки мусора, ни рантайма.
-
-### Сборка
-* Linux: `gcc -std=c11 -mavx2 -mfma` → ELF64.
-* Windows: `rustc` + `lld-link` → PE32+ (MSVC CRT).
-* `--lib` → `.so` / `.dll` с C-ABI.
-
-**Расширения файлов:** `.ix`
-
----
-
-## Дорожная карта
-
-| Версия | Содержание | Состояние |
-| :--- | :--- | :--- |
-| `1.5.0` | Менеджер пакетов `.ixpkg`, реестр модулей, `ixc add`/`ixc publish` | в работе |
-| `1.6.0` | Vulkan-бэкенд `.ixs` в рантайме, горячая перезагрузка шейдеров, отладчик в VS Code | план |
-| `1.7.0` | Кросс-компиляция под Linux/ARM64 и macOS, единый `ixc build --target all` | план |
-| `1.7.2` | LTS-ветка: стабилизация ABI, только исправления | план |
+See the release archives; 1.4.0 keeps every feature of those builds (`.ixcfg` zero-copy configs,
+`.ixsh` automation, `.ixh`/`.ixg` modules, Win32 + Direct2D GUI hosts, `str_from_buf`, `asm-label`
+extern pinning, `--lib` shared libraries).

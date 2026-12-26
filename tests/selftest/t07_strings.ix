@@ -1,0 +1,19 @@
+// str_* builtins: str_from_buf zero-copy views, length, slicing, concat, numeric formatting.
+fn main() -> i32 {
+    let raw: *u8 = mem_alloc(16);
+    raw[0] = 73; // I
+    raw[1] = 88; // X
+    raw[2] = 45; // -
+    raw[3] = 49; // 1
+    raw[4] = 46; // .
+    raw[5] = 52; // 4
+    let s: str = str_from_buf(raw, 0, 6);
+    println(str_concat("from_buf=", s));
+    println(str_concat("len=", int_to_str(str_len(s))));
+    println(str_concat("concat=", str_concat(s, str_concat("-lang v", "1.4.0"))));
+    println(str_concat("int=", int_to_str(-123456789)));
+    println(str_concat("float=", float_to_str(2.5)));
+    println(str_concat("slice=", str_substr(s, 0, 2)));
+    mem_free(raw);
+    return 0;
+}

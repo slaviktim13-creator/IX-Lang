@@ -1,0 +1,12 @@
+[project]
+name = "incr_app"
+version = "1.0.0"
+entry = "src/main.ix"
+
+[dependencies]
+gfx = { path = "libs/gfx", version = "1.2.0" }
+
+[build]
+target = "native"
+opt = "O2"
+output_dir = "build"
