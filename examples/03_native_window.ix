@@ -1,0 +1,39 @@
+// IX-Lang v1.4.0 — нативное окно без Electron, Qt и браузера.
+//
+// gpu_init создаёт HWND (Win32) и цепочку обмена DXGI, gpu_title обновляет
+// заголовок окна, gpu_present отдаёт кадр. Ни одного мегабайта рантайма.
+// На Linux/macOS тот же код компилируется и работает как headless-заглушка.
+//
+// Сборка (GUI без консоли):  ixc 03_native_window.ix --target windows-x64 --subsystem windows -o window.exe
+import std::gpu;
+
+fn main() -> i32 {
+    let w: i32 = 960;
+    let h: i32 = 540;
+    let win: i64 = gpu_init(w, h, "IX-Lang · нативное окно");
+    if win != 0 {
+        println("окно создано, цикл кадров пошёл");
+    } else {
+        println("headless-режим: окно создаётся только на Windows");
+    }
+
+    let mut frame: i64 = 0;
+    let t0: f64 = time_ms();
+    while frame < 300 {
+        // плавно меняем фон — видно, что цикл реально рисует
+        let t: f32 = (frame as f32) / 300.0f32;
+        let _c: i32 = gpu_clear(win, 0.02f32 + t * 0.1f32, 0.05f32, 0.20f32 + t * 0.2f32, 1.0f32);
+        let _p: i32 = gpu_present(win);
+        if frame % 60 == 0 {
+            gpu_title(win, str_concat("IX-Lang · кадр ", int_to_str(frame)));
+        }
+        frame = frame + 1;
+    }
+    let t1: f64 = time_ms();
+
+    println(str_concat("кадров=", int_to_str(frame)));
+    println(str_concat("прошло, мс=", float_to_str(t1 - t0)));
+    println(str_concat("окно живо=", int_to_str(gpu_alive(win) as i64)));
+    let _cl: i32 = gpu_close(win);
+    return 0;
+}

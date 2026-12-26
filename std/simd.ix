@@ -1,0 +1,72 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// IX-Lang v1.4.0 — std::simd
+// Vector helpers: AVX2 kernels written in pure IX-Lang on f32x8 / f32x4.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Sum a f32 array with 8-wide AVX2 accumulation.
+fn simd_sum8(data: *f32, n: i64) -> f32 {
+    let mut acc: f32x8 = v8_splat(0.0);
+    let mut i: i64 = 0;
+    let mut rest: f32 = 0.0;
+    while i + 8 <= n {
+        let v: f32x8 = v8_load(data + i);
+        acc = acc + v;
+        i = i + 8;
+    }
+    while i < n {
+        rest = rest + data[i];
+        i = i + 1;
+    }
+    return acc.hsum() + rest;
+}
+
+/// Dot product of two f32 arrays with 8-wide FMA.
+fn simd_dot8(a: *f32, b: *f32, n: i64) -> f32 {
+    let mut acc: f32x8 = v8_splat(0.0);
+    let mut i: i64 = 0;
+    let mut rest: f32 = 0.0;
+    while i + 8 <= n {
+        let va: f32x8 = v8_load(a + i);
+        let vb: f32x8 = v8_load(b + i);
+        acc = v8_fma(va, vb, acc);
+        i = i + 8;
+    }
+    while i < n {
+        rest = rest + a[i] * b[i];
+        i = i + 1;
+    }
+    return acc.hsum() + rest;
+}
+
+/// `out[i] = a[i] * s + b[i]` fused multiply-add over f32x8.
+fn simd_axpy8(a: *f32, s: f32, b: *f32, out: *f32, n: i64) {
+    let sv: f32x8 = v8_splat(s);
+    let mut i: i64 = 0;
+    while i + 8 <= n {
+        let va: f32x8 = v8_load(a + i);
+        let vb: f32x8 = v8_load(b + i);
+        let r: f32x8 = v8_fma(va, sv, vb);
+        r.store(out + i);
+        i = i + 8;
+    }
+    while i < n {
+        out[i] = a[i] * s + b[i];
+        i = i + 1;
+    }
+}
+
+/// Squared length of 4 consecutive floats in one SSE register.
+fn simd_len4(p: *f32) -> f32 {
+    let v: f32x4 = v4_load(p);
+    return v.dot(v).sqrt();
+}
+
+/// Element-wise f32x8 add (exposed so tests can exercise operator overloads).
+fn simd_add8(a: f32x8, b: f32x8) -> f32x8 {
+    return a + b;
+}
+
+/// Element-wise f32x4 scale by a scalar (broadcast multiply).
+fn simd_scale4(v: f32x4, k: f32) -> f32x4 {
+    return v * k;
+}

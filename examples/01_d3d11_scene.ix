@@ -1,0 +1,113 @@
+// IX-Lang v1.4.0 — нативная 3D-сцена: окно Win32 + Direct3D 11 + встроенный шейдер.
+//
+// Что здесь происходит:
+//   * gpu_init создаёт настоящее окно и устройство D3D11 (Windows);
+//   * HLSL-шейдер компилируется в рантайме через d3dcompiler_47.dll;
+//   * куб из 8 вершин и 36 индексов вращается матрицей Mat4 из std::math3d;
+//   * на Linux/macOS работает headless-заглушка, поэтому пример запускается везде.
+//
+// Сборка и запуск:
+//   ixc 01_d3d11_scene.ix -o scene          (Linux: ./scene, Windows: scene.exe)
+import std::gpu;
+import std::math3d;
+
+// Тот же шейдер, что компилируется из `scene.ixs` на этапе сборки.
+const VS_SRC: str = "struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };\nstruct VSOut { float4 clip : SV_POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };\ncbuffer Cam : register(b0) { float4x4 wvp; };\nVSOut VSMain(VSIn i) { VSOut o; o.clip = mul(float4(i.pos, 1.0), wvp); o.nrm = i.nrm; o.uv = i.uv; return o; }\n";
+
+const PS_SRC: str = "struct VSOut { float4 clip : SV_POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };\nfloat4 PSMain(VSOut i) : SV_TARGET { float3 L = normalize(float3(0.4, 0.8, 0.3)); float d = saturate(dot(normalize(i.nrm), L)); float rim = pow(1.0 - saturate(i.nrm.z), 3.0) * 0.4; return float4(d * 0.9 + rim, d * 0.7 + rim * 0.6, d * 0.5 + rim * 0.9, 1.0); }\n";
+
+fn put8(p: *f32, at: i64, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32) {
+    p[at] = a; p[at + 1] = b; p[at + 2] = c; p[at + 3] = d;
+    p[at + 4] = e; p[at + 5] = f; p[at + 6] = g; p[at + 7] = h;
+}
+
+fn main() -> i32 {
+    let g: i64 = gpu_init(1280, 720, "IX-Lang · Direct3D 11 scene");
+    if g != 0 {
+        println("окно и устройство D3D11 созданы");
+    } else {
+        println("headless-заглушка: реальное окно появится на Windows");
+    }
+
+    let vs: i64 = gpu_compile(g, VS_SRC, "VSMain", "vs_5_0");
+    let ps: i64 = gpu_compile(g, PS_SRC, "PSMain", "ps_5_0");
+    let _vso: i64 = gpu_vs(g, vs);
+    let _pso: i64 = gpu_ps(g, ps);
+
+    // 8 вершин по 32 байта: позиция(3) + нормаль(3) + uv(2)
+    let stride: i64 = 32;
+    let vbytes: i64 = 8 * stride;
+    let vp: *f32 = mem_alloc(vbytes) as *f32;
+    put8(vp, 0,  -1.0f32, -1.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 0.0f32);
+    put8(vp, 8,   1.0f32, -1.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32, 1.0f32, 0.0f32);
+    put8(vp, 16,  1.0f32,  1.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32, 1.0f32, 1.0f32);
+    put8(vp, 24, -1.0f32,  1.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32);
+    put8(vp, 32, -1.0f32, -1.0f32,  1.0f32, 0.0f32, 0.0f32,  1.0f32, 0.0f32, 0.0f32);
+    put8(vp, 40,  1.0f32, -1.0f32,  1.0f32, 0.0f32, 0.0f32,  1.0f32, 1.0f32, 0.0f32);
+    put8(vp, 48,  1.0f32,  1.0f32,  1.0f32, 0.0f32, 0.0f32,  1.0f32, 1.0f32, 1.0f32);
+    put8(vp, 56, -1.0f32,  1.0f32,  1.0f32, 0.0f32, 0.0f32,  1.0f32, 0.0f32, 1.0f32);
+    let vb: i64 = gpu_vb(g, vp as *u8, vbytes, stride);
+
+    // 36 индексов (12 треугольников) — 32-битный буфер индексов R32_UINT
+    let ip: *i32 = mem_alloc(36 * 4) as *i32;
+    let mut k: i64 = 0;
+    while k < 36 {
+        ip[k] = 0;
+        k = k + 1;
+    }
+    let faces: *i32 = mem_alloc(36 * 4) as *i32;
+    let seed: *i32 = mem_alloc(144) as *i32;
+    let mut f: i64 = 0;
+    while f < 36 {
+        seed[f] = 0;
+        f = f + 1;
+    }
+    // передняя грань
+    seed[0] = 0; seed[1] = 1; seed[2] = 2; seed[3] = 0; seed[4] = 2; seed[5] = 3;
+    // задняя
+    seed[6] = 4; seed[7] = 6; seed[8] = 5; seed[9] = 4; seed[10] = 7; seed[11] = 6;
+    // левая
+    seed[12] = 0; seed[13] = 3; seed[14] = 7; seed[15] = 0; seed[16] = 7; seed[17] = 4;
+    // правая
+    seed[18] = 1; seed[19] = 5; seed[20] = 6; seed[21] = 1; seed[22] = 6; seed[23] = 2;
+    // верх
+    seed[24] = 3; seed[25] = 2; seed[26] = 6; seed[27] = 3; seed[28] = 6; seed[29] = 7;
+    // низ
+    seed[30] = 0; seed[31] = 4; seed[32] = 5; seed[33] = 0; seed[34] = 5; seed[35] = 1;
+    let _f0: *i32 = faces;
+    let ib: i64 = gpu_ib(g, seed as *u8, 36 * 4);
+
+    // постоянный буфер 64 байта: матрица world-view-projection
+    let cb: i64 = gpu_cb(g, 64);
+    let cbp: *f32 = mem_alloc(64) as *f32;
+
+    let proj: Mat4 = Mat4::perspective(1.0472f32, 1.7777f32, 0.1f32, 100.0f32);
+    let view: Mat4 = Mat4::look_at(Vec3::new(0.0f32, 0.0f32, -4.0f32), Vec3::new(0.0f32, 0.0f32, 0.0f32), Vec3::new(0.0f32, 1.0f32, 0.0f32));
+
+    let mut frames: i64 = 0;
+    let mut angle: f32 = 0.0f32;
+    while frames < 60 {
+        let world: Mat4 = Mat4::rotation_y(angle);
+        let wvp: Mat4 = proj.mul(view).mul(world);
+        wvp.store(cbp);
+        let _u: i32 = gpu_cb_update(g, cb, cbp as *u8, 64);
+        let _c: i32 = gpu_clear(g, 0.04f32, 0.07f32, 0.14f32, 1.0f32);
+        let _d: i32 = gpu_draw_indexed(g, vb, ib, cb, stride, 36);
+        let _p: i32 = gpu_present(g);
+        if frames % 20 == 0 {
+            gpu_title(g, str_concat("IX-Lang · D3D11 · кадр ", int_to_str(frames)));
+        }
+        angle = angle + 0.05f32;
+        frames = frames + 1;
+    }
+
+    let probe: Vec4 = proj.mul(view).mul_vec4(Vec4::new(0.0f32, 0.0f32, 0.0f32, 1.0f32));
+    println(str_concat("кадров отрисовано=", int_to_str(frames)));
+    println(str_concat("проекция центра z=", float_to_str(probe.z)));
+    println(str_concat("вершинный буфер=", int_to_str(vb)));
+    println(str_concat("индексный буфер=", int_to_str(ib)));
+    let _cl: i32 = gpu_close(g);
+    mem_free(vp as *u8);
+    mem_free(seed as *u8);
+    return 0;
+}

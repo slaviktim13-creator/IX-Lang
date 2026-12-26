@@ -1,0 +1,36 @@
+// IX-Lang v1.4.0 — шейдер сцены из 01_d3d11_scene.ix в родном формате `.ixs`.
+//   ixc scene.ixs --emit hlsl --sm 5.0 -o scene.hlsl
+//   ixc scene.ixs --emit spirv -o scene.spv
+cbuffer Cam : register(b0) {
+    mat4 wvp;
+}
+
+struct VsInput {
+    @loc(0) vec3 pos : POSITION;
+    @loc(1) vec3 nrm : NORMAL;
+    @loc(2) vec2 uv : TEXCOORD0;
+}
+
+struct VsOutput {
+    @builtin(position) vec4 clip : SV_POSITION;
+    @loc(0) vec3 nrm : NORMAL;
+    @loc(1) vec2 uv : TEXCOORD0;
+}
+
+@vertex
+fn vs_main(i: VsInput) -> VsOutput {
+    let mut o: VsOutput;
+    o.clip = wvp * vec4(i.pos.x, i.pos.y, i.pos.z, 1.0);
+    o.nrm = i.nrm;
+    o.uv = i.uv;
+    return o;
+}
+
+@pixel
+fn ps_main(i: VsOutput) -> @loc(0) vec4 : SV_TARGET {
+    let l = normalize(vec3(0.4, 0.8, 0.3));
+    let n = normalize(i.nrm);
+    let d = max(dot(n, l), 0.0);
+    let rim = pow(1.0 - max(n.z, 0.0), 3.0) * 0.4;
+    return vec4(d * 0.9 + rim, d * 0.7 + rim * 0.6, d * 0.5 + rim * 0.9, 1.0);
+}

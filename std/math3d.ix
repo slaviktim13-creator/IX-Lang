@@ -1,0 +1,337 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// IX-Lang v1.4.0 — std::math3d
+// Vec3 / Vec4 / Quat / Mat4 on top of the hardware f32x4 SIMD type.
+// Every operation that touches 4 numbers runs on one SSE register.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const IX_PI: f32 = 3.14159265358979323846;
+const IX_TAU: f32 = 6.28318530717958647692;
+const IX_DEG2RAD: f32 = 0.01745329251994329577;
+
+// ── Vec3 ──────────────────────────────────────────────────────────────────
+struct Vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+impl Vec3 {
+    fn new(x: f32, y: f32, z: f32) -> Vec3 {
+        return Vec3 { x: x, y: y, z: z };
+    }
+    fn zero() -> Vec3 {
+        return Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    }
+    fn splat(v: f32) -> Vec3 {
+        return Vec3 { x: v, y: v, z: v };
+    }
+    fn add(self, o: Vec3) -> Vec3 {
+        return Vec3 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z };
+    }
+    fn sub(self, o: Vec3) -> Vec3 {
+        return Vec3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z };
+    }
+    fn scale(self, s: f32) -> Vec3 {
+        return Vec3 { x: self.x * s, y: self.y * s, z: self.z * s };
+    }
+    fn dot(self, o: Vec3) -> f32 {
+        let a: f32x4 = v4(self.x, self.y, self.z, 0.0);
+        let b: f32x4 = v4(o.x, o.y, o.z, 0.0);
+        return a.dot(b);
+    }
+    fn cross(self, o: Vec3) -> Vec3 {
+        return Vec3 {
+            x: self.y * o.z - self.z * o.y,
+            y: self.z * o.x - self.x * o.z,
+            z: self.x * o.y - self.y * o.x,
+        };
+    }
+    fn length(self) -> f32 {
+        let a: f32x4 = v4(self.x, self.y, self.z, 0.0);
+        return a.dot(a).sqrt();
+    }
+    fn length_sq(self) -> f32 {
+        let a: f32x4 = v4(self.x, self.y, self.z, 0.0);
+        return a.dot(a);
+    }
+    fn normalize(self) -> Vec3 {
+        let l: f32 = self.length();
+        if l <= 0.000001 { return Vec3 { x: 0.0, y: 0.0, z: 0.0 }; }
+        let inv: f32 = 1.0 / l;
+        return self.scale(inv);
+    }
+    fn lerp(self, o: Vec3, t: f32) -> Vec3 {
+        return Vec3 {
+            x: self.x + (o.x - self.x) * t,
+            y: self.y + (o.y - self.y) * t,
+            z: self.z + (o.z - self.z) * t,
+        };
+    }
+    /// SIMD path: 4 vec3 packed as SoA-free vectors, dot via f32x4.
+    fn dot4(a: f32x4, b: f32x4) -> f32 {
+        return a.dot(b);
+    }
+}
+
+// ── Vec4 ──────────────────────────────────────────────────────────────────
+struct Vec4 {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+impl Vec4 {
+    fn new(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+        return Vec4 { x: x, y: y, z: z, w: w };
+    }
+    fn zero() -> Vec4 {
+        return Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
+    }
+    fn from_vec3(v: Vec3, w: f32) -> Vec4 {
+        return Vec4 { x: v.x, y: v.y, z: v.z, w: w };
+    }
+    fn add(self, o: Vec4) -> Vec4 {
+        let a: f32x4 = v4(self.x, self.y, self.z, self.w);
+        let b: f32x4 = v4(o.x, o.y, o.z, o.w);
+        let s: f32x4 = a + b;
+        return Vec4 { x: s.get(0), y: s.get(1), z: s.get(2), w: s.get(3) };
+    }
+    fn sub(self, o: Vec4) -> Vec4 {
+        let a: f32x4 = v4(self.x, self.y, self.z, self.w);
+        let b: f32x4 = v4(o.x, o.y, o.z, o.w);
+        let s: f32x4 = a - b;
+        return Vec4 { x: s.get(0), y: s.get(1), z: s.get(2), w: s.get(3) };
+    }
+    fn scale(self, k: f32) -> Vec4 {
+        let a: f32x4 = v4(self.x, self.y, self.z, self.w);
+        let s: f32x4 = a * k;
+        return Vec4 { x: s.get(0), y: s.get(1), z: s.get(2), w: s.get(3) };
+    }
+    fn dot(self, o: Vec4) -> f32 {
+        let a: f32x4 = v4(self.x, self.y, self.z, self.w);
+        let b: f32x4 = v4(o.x, o.y, o.z, o.w);
+        return a.dot(b);
+    }
+    fn length(self) -> f32 {
+        let a: f32x4 = v4(self.x, self.y, self.z, self.w);
+        return a.dot(a).sqrt();
+    }
+    fn normalize(self) -> Vec4 {
+        let a: f32x4 = v4(self.x, self.y, self.z, self.w);
+        let l: f32 = a.dot(a).sqrt();
+        if l <= 0.000001 { return Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }; }
+        return self.scale(1.0 / l);
+    }
+    fn to_vec3(self) -> Vec3 {
+        return Vec3 { x: self.x, y: self.y, z: self.z };
+    }
+    fn to_simd(self) -> f32x4 {
+        return v4(self.x, self.y, self.z, self.w);
+    }
+}
+
+// ── Quaternion ────────────────────────────────────────────────────────────
+struct Quat {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+impl Quat {
+    fn identity() -> Quat {
+        return Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+    }
+    fn new(x: f32, y: f32, z: f32, w: f32) -> Quat {
+        return Quat { x: x, y: y, z: z, w: w };
+    }
+    fn from_axis_angle(axis: Vec3, radians: f32) -> Quat {
+        let n: Vec3 = axis.normalize();
+        let h: f32 = radians * 0.5;
+        let sn: f32 = sin(h);
+        let cs: f32 = cos(h);
+        return Quat { x: n.x * sn, y: n.y * sn, z: n.z * sn, w: cs };
+    }
+    fn mul(self, o: Quat) -> Quat {
+        return Quat {
+            x: self.w * o.x + self.x * o.w + self.y * o.z - self.z * o.y,
+            y: self.w * o.y - self.x * o.z + self.y * o.w + self.z * o.x,
+            z: self.w * o.z + self.x * o.y - self.y * o.x + self.z * o.w,
+            w: self.w * o.w - self.x * o.x - self.y * o.y - self.z * o.z,
+        };
+    }
+    fn length(self) -> f32 {
+        let a: f32x4 = v4(self.x, self.y, self.z, self.w);
+        return a.dot(a).sqrt();
+    }
+    fn normalize(self) -> Quat {
+        let l: f32 = self.length();
+        if l <= 0.000001 { return Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }; }
+        let inv: f32 = 1.0 / l;
+        return Quat { x: self.x * inv, y: self.y * inv, z: self.z * inv, w: self.w * inv };
+    }
+    fn rotate_vec3(self, v: Vec3) -> Vec3 {
+        let q: Vec3 = Vec3 { x: self.x, y: self.y, z: self.z };
+        let t: Vec3 = q.cross(v).scale(2.0);
+        return v.add(t.scale(self.w)).add(q.cross(t));
+    }
+    fn to_mat4(self) -> Mat4 {
+        let n: Quat = self.normalize();
+        let xx: f32 = n.x * n.x;
+        let yy: f32 = n.y * n.y;
+        let zz: f32 = n.z * n.z;
+        let xy: f32 = n.x * n.y;
+        let xz: f32 = n.x * n.z;
+        let yz: f32 = n.y * n.z;
+        let wx: f32 = n.w * n.x;
+        let wy: f32 = n.w * n.y;
+        let wz: f32 = n.w * n.z;
+        return Mat4 {
+            r0: v4(1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy), 0.0),
+            r1: v4(2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx), 0.0),
+            r2: v4(2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy), 0.0),
+            r3: v4(0.0, 0.0, 0.0, 1.0),
+        };
+    }
+}
+
+// ── Mat4 (row-major, 4 × f32x4 — one AVX register per two rows) ──────────
+struct Mat4 {
+    r0: f32x4,
+    r1: f32x4,
+    r2: f32x4,
+    r3: f32x4,
+}
+
+impl Mat4 {
+    fn identity() -> Mat4 {
+        return Mat4 {
+            r0: v4(1.0, 0.0, 0.0, 0.0),
+            r1: v4(0.0, 1.0, 0.0, 0.0),
+            r2: v4(0.0, 0.0, 1.0, 0.0),
+            r3: v4(0.0, 0.0, 0.0, 1.0),
+        };
+    }
+    /// Translation matrix for column vectors: `M * (x,y,z,1)` translates.
+    fn translation(x: f32, y: f32, z: f32) -> Mat4 {
+        return Mat4 {
+            r0: v4(1.0, 0.0, 0.0, x),
+            r1: v4(0.0, 1.0, 0.0, y),
+            r2: v4(0.0, 0.0, 1.0, z),
+            r3: v4(0.0, 0.0, 0.0, 1.0),
+        };
+    }
+    fn scaling(x: f32, y: f32, z: f32) -> Mat4 {
+        return Mat4 {
+            r0: v4(x, 0.0, 0.0, 0.0),
+            r1: v4(0.0, y, 0.0, 0.0),
+            r2: v4(0.0, 0.0, z, 0.0),
+            r3: v4(0.0, 0.0, 0.0, 1.0),
+        };
+    }
+    /// Right-handed rotation about +Y for column vectors: `(0,0,1)` maps to
+    /// `(sin, 0, cos)`, matching `Quat::from_axis_angle(+Y, radians)`.
+    fn rotation_y(radians: f32) -> Mat4 {
+        let c: f32 = cos(radians);
+        let s: f32 = sin(radians);
+        return Mat4 {
+            r0: v4(c, 0.0, s, 0.0),
+            r1: v4(0.0, 1.0, 0.0, 0.0),
+            r2: v4(-s, 0.0, c, 0.0),
+            r3: v4(0.0, 0.0, 0.0, 1.0),
+        };
+    }
+    /// 4x4 multiply.  The right-hand matrix columns are transposed once, then
+    /// each output row costs four `vdpbf16`-class dot products (`dotps`).
+    fn mul(self, o: Mat4) -> Mat4 {
+        let c0: f32x4 = v4(o.r0.get(0), o.r1.get(0), o.r2.get(0), o.r3.get(0));
+        let c1: f32x4 = v4(o.r0.get(1), o.r1.get(1), o.r2.get(1), o.r3.get(1));
+        let c2: f32x4 = v4(o.r0.get(2), o.r1.get(2), o.r2.get(2), o.r3.get(2));
+        let c3: f32x4 = v4(o.r0.get(3), o.r1.get(3), o.r2.get(3), o.r3.get(3));
+        return Mat4 {
+            r0: v4(self.r0.dot(c0), self.r0.dot(c1), self.r0.dot(c2), self.r0.dot(c3)),
+            r1: v4(self.r1.dot(c0), self.r1.dot(c1), self.r1.dot(c2), self.r1.dot(c3)),
+            r2: v4(self.r2.dot(c0), self.r2.dot(c1), self.r2.dot(c2), self.r2.dot(c3)),
+            r3: v4(self.r3.dot(c0), self.r3.dot(c1), self.r3.dot(c2), self.r3.dot(c3)),
+        };
+    }
+    fn mul_vec4(self, v: Vec4) -> Vec4 {
+        let x: f32x4 = v4(v.x, v.y, v.z, v.w);
+        let c0: f32x4 = v4(self.r0.get(0), self.r1.get(0), self.r2.get(0), self.r3.get(0));
+        let c1: f32x4 = v4(self.r0.get(1), self.r1.get(1), self.r2.get(1), self.r3.get(1));
+        let c2: f32x4 = v4(self.r0.get(2), self.r1.get(2), self.r2.get(2), self.r3.get(2));
+        let c3: f32x4 = v4(self.r0.get(3), self.r1.get(3), self.r2.get(3), self.r3.get(3));
+        let s0: f32x4 = v4_splat(v.x);
+        let s1: f32x4 = v4_splat(v.y);
+        let s2: f32x4 = v4_splat(v.z);
+        let s3: f32x4 = v4_splat(v.w);
+        let out: f32x4 = v4_fma(c0, s0, v4_fma(c1, s1, v4_fma(c2, s2, c3 * s3)));
+        let _ = x;
+        return Vec4 { x: out.get(0), y: out.get(1), z: out.get(2), w: out.get(3) };
+    }
+    /// Right-handed perspective projection (depth 0..1, D3D style).
+    fn perspective(fov_y_rad: f32, aspect: f32, znear: f32, zfar: f32) -> Mat4 {
+        let f: f32 = 1.0 / tan(fov_y_rad * 0.5);
+        let nf: f32 = 1.0 / (znear - zfar);
+        return Mat4 {
+            r0: v4(f / aspect, 0.0, 0.0, 0.0),
+            r1: v4(0.0, f, 0.0, 0.0),
+            r2: v4(0.0, 0.0, zfar * nf, znear * zfar * nf),
+            r3: v4(0.0, 0.0, -1.0, 0.0),
+        };
+    }
+    fn orthographic(width: f32, height: f32, znear: f32, zfar: f32) -> Mat4 {
+        let nf: f32 = 1.0 / (znear - zfar);
+        return Mat4 {
+            r0: v4(2.0 / width, 0.0, 0.0, 0.0),
+            r1: v4(0.0, 2.0 / height, 0.0, 0.0),
+            r2: v4(0.0, 0.0, nf, znear * nf),
+            r3: v4(0.0, 0.0, 0.0, 1.0),
+        };
+    }
+    fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+        let f: Vec3 = target.sub(eye).normalize();
+        let s: Vec3 = f.cross(up).normalize();
+        let u: Vec3 = s.cross(f);
+        return Mat4 {
+            r0: v4(s.x, s.y, s.z, -s.dot(eye)),
+            r1: v4(u.x, u.y, u.z, -u.dot(eye)),
+            r2: v4(-f.x, -f.y, -f.z, f.dot(eye)),
+            r3: v4(0.0, 0.0, 0.0, 1.0),
+        };
+    }
+    fn get(self, row: i32, col: i32) -> f32 {
+        if row == 0 { return self.r0.get(col); }
+        if row == 1 { return self.r1.get(col); }
+        if row == 2 { return self.r2.get(col); }
+        return self.r3.get(col);
+    }
+    fn store(self, out: *f32) {
+        self.r0.store(out);
+        self.r1.store(out + 4);
+        self.r2.store(out + 8);
+        self.r3.store(out + 12);
+    }
+}
+
+// ── helpers ───────────────────────────────────────────────────────────────
+fn ix_deg_to_rad(d: f32) -> f32 {
+    return d * IX_DEG2RAD;
+}
+
+fn ix_max_f32(a: f32, b: f32) -> f32 {
+    if a > b { return a; }
+    return b;
+}
+
+fn ix_min_f32(a: f32, b: f32) -> f32 {
+    if a < b { return a; }
+    return b;
+}
+
+fn ix_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}

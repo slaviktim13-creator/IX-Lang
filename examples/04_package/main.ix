@@ -1,0 +1,9 @@
+// IX-Lang v1.4.0 — иерархические импорты и инкрементальная сборка пакета.
+//   ixc build 04_package/pkg.ixproj
+import "mathx.ix";
+
+fn main() -> i32 {
+    println(str_concat("fac(10)=", int_to_str(fac(10))));
+    println(str_concat("fib(20)=", int_to_str(fib(20))));
+    return 0;
+}

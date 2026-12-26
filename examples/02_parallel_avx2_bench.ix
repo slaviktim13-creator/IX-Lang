@@ -1,0 +1,84 @@
+// IX-Lang v1.4.0 — бенчмарк: 12 потоков + AVX2 за один вечер.
+//
+// Считаем 64 миллиона элементов тремя способами:
+//   1) обычный цикл в одном потоке;
+//   2) тот же цикл с f32x8 (AVX2/FMA) — 8 элементов за инструкцию;
+//   3) parallel_for по всем ядрам поверх AVX2-ядра.
+//
+// Сборка и запуск:  ixc 02_parallel_avx2_bench.ix -o bench && ./bench
+import std::simd;
+
+const N: i64 = 64000000;
+
+fn main() -> i32 {
+    let a: *f32 = mem_alloc(N * 4) as *f32;
+    let b: *f32 = mem_alloc(N * 4) as *f32;
+    let out: *f32 = mem_alloc(N * 4) as *f32;
+
+    let mut i: i64 = 0;
+    while i < N {
+        a[i] = (i as f32) * 0.000001f32;
+        b[i] = 1.000001f32;
+        out[i] = 0.0f32;
+        i = i + 1;
+    }
+
+    // ── 1. скалярный цикл, одно ядро ──
+    let t0: i64 = time_ns();
+    i = 0;
+    while i < N {
+        out[i] = a[i] * b[i] + 1.5f32;
+        i = i + 1;
+    }
+    let t1: i64 = time_ns();
+
+    // ── 2. AVX2: 8 значений за одну инструкцию vfmadd231ps ──
+    let t2: i64 = time_ns();
+    let one: f32x8 = v8_splat(1.5f32);
+    i = 0;
+    while i + 8 <= N {
+        let va: f32x8 = v8_load(a + i);
+        let vb: f32x8 = v8_load(b + i);
+        let r: f32x8 = v8_fma(va, vb, one);
+        r.store(out + i);
+        i = i + 8;
+    }
+    let t3: i64 = time_ns();
+
+    // ── 3. те же ядра, но параллельно ──
+    let t4: i64 = time_ns();
+    parallel_for(0, N / 8, |chunk| {
+        let base: i64 = chunk * 8;
+        let va: f32x8 = v8_load(a + base);
+        let vb: f32x8 = v8_load(b + base);
+        let r: f32x8 = v8_fma(va, vb, one);
+        r.store(out + base);
+    });
+    let t5: i64 = time_ns();
+
+    let ms_scalar: i64 = (t1 - t0) / 1000000;
+    let ms_avx: i64 = (t3 - t2) / 1000000;
+    let ms_par: i64 = (t5 - t4) / 1000000;
+    if ms_scalar < 1 { println("ОШИБКА: слишком быстрый замер"); }
+
+    let mut check: f64 = 0.0;
+    i = 0;
+    while i < N {
+        check = check + out[i] as f64;
+        i = i + 1000000;
+    }
+
+    println(str_concat("элементов=", int_to_str(N)));
+    println(str_concat("потоков ОС=", int_to_str(num_threads())));
+    println(str_concat("скаляр, мс=", int_to_str(ms_scalar)));
+    println(str_concat("AVX2, мс=", int_to_str(ms_avx)));
+    println(str_concat("AVX2+потоки, мс=", int_to_str(ms_par)));
+    if ms_par > 0 {
+        println(str_concat("ускорение x=", float_to_str((ms_scalar as f32) / (ms_par as f32))));
+    }
+    println(str_concat("контрольная сумма=", float_to_str(check as f32)));
+    mem_free(a as *u8);
+    mem_free(b as *u8);
+    mem_free(out as *u8);
+    return 0;
+}

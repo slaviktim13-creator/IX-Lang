@@ -1,0 +1,12 @@
+# IX-Lang v1.4.0 — манифест пакета с кешем объектов.
+[project]
+name = "pkg_demo"
+version = "1.4.0"
+entry = "main.ix"
+
+[build]
+target = "linux-x64"
+type = "exe"
+opt = "O3"
+output_dir = "build"
+incremental = true

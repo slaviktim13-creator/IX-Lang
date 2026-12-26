@@ -1,0 +1,57 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// IX-Lang v1.4.0 — std::thread
+// Thin typed façade over the native scheduler primitives.  All of it lowers
+// to OS threads (pthreads on POSIX, CreateThread / std::thread on Windows).
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Number of logical cores available to this process.
+fn thread_count() -> i32 {
+    return num_threads();
+}
+
+/// Split `[start, end)` into `parts` nearly equal ranges and return the
+/// boundary of part `i` (used by hand-rolled worker pools).
+fn thread_partition(start: i64, end: i64, parts: i64, i: i64) -> i64 {
+    if parts <= 0 { return start; }
+    let total: i64 = end - start;
+    let base: i64 = total / parts;
+    let rem: i64 = total - base * parts;
+    let mut b: i64 = start;
+    let mut k: i64 = 0;
+    while k < i {
+        b = b + base;
+        if k < rem { b = b + 1; }
+        k = k + 1;
+    }
+    return b;
+}
+
+/// Cooperative yield so a spinner does not starve the other workers.
+fn thread_yield() {
+    yield_now();
+}
+
+/// Busy-wait until `*flag` becomes non-zero (or `timeout_ms` expires).
+/// Returns true when the flag was observed.
+fn thread_wait_flag(flag: *i64, timeout_ms: i64) -> bool {
+    let t0: f64 = time_ms();
+    while atomic_load_i64(flag) == 0 {
+        let elapsed: f64 = time_ms() - t0;
+        if timeout_ms > 0 && elapsed > (timeout_ms as f64) { return false; }
+        yield_now();
+    }
+    return true;
+}
+
+fn thread_set_flag(flag: *i64) {
+    atomic_store_i64(flag, 1);
+}
+
+fn thread_clear_flag(flag: *i64) {
+    atomic_store_i64(flag, 0);
+}
+
+/// Atomic fetch-add over a 64-bit cell (lock-free, `LOCK XADD` / `ldaxr`).
+fn thread_add_i64(cell: *i64, delta: i64) -> i64 {
+    return atomic_add_i64(cell, delta);
+}

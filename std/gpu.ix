@@ -1,0 +1,123 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// IX-Lang v1.4.0 — std::gpu (Direct3D 11)
+// Native GPU access: device, swap chain bound to a Win32 window, vertex /
+// index / constant buffers, BC5/BC7 compressed textures, HLSL compiled at
+// runtime through D3DCompile (d3dcompiler_47.dll), indexed drawing.
+//
+// The implementation is part of the compiler's native runtime; this module is
+// the typed surface.  On Linux every call reports failure (returns 0 / -1) so
+// the same source still builds and runs headless.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ── DXGI formats accepted by `gpu_texture_bc` ────────────────────────────
+const GPU_FMT_RGBA8: u32 = 28;
+const GPU_FMT_BC5_UNORM: u32 = 83;
+const GPU_FMT_BC7_UNORM: u32 = 98;
+
+// ── D3D11 primitive topologies ───────────────────────────────────────────
+const GPU_TRIANGLELIST: i64 = 4;
+const GPU_TRIANGLESTRIP: i64 = 5;
+
+extern "C" fn gpu_window_open(width: i32, height: i32, title: *u8, title_len: i64) -> i64;
+extern "C" fn gpu_window_poll(handle: i64) -> i32;
+extern "C" fn gpu_window_close(handle: i64) -> i32;
+extern "C" fn gpu_set_title(handle: i64, text: *u8, text_len: i64);
+extern "C" fn gpu_begin_frame(handle: i64, r: f32, g: f32, b: f32, a: f32) -> i32;
+extern "C" fn gpu_end_frame(handle: i64) -> i32;
+extern "C" fn gpu_shader(handle: i64, src: *u8, src_len: i64, entry: *u8, entry_len: i64, target: *u8, target_len: i64) -> i64;
+extern "C" fn gpu_vertex_shader(handle: i64, code: i64) -> i64;
+extern "C" fn gpu_pixel_shader(handle: i64, code: i64) -> i64;
+extern "C" fn gpu_vertex_buffer(handle: i64, data: *u8, bytes: i64, stride: i64) -> i64;
+extern "C" fn gpu_index_buffer(handle: i64, data: *u8, bytes: i64) -> i64;
+extern "C" fn gpu_const_buffer(handle: i64, bytes: i64) -> i64;
+extern "C" fn gpu_update_const_buffer(handle: i64, cb: i64, data: *u8, bytes: i64) -> i32;
+extern "C" fn gpu_texture_bc(handle: i64, width: i32, height: i32, format: u32, data: *u8, bytes: i64) -> i64;
+extern "C" fn gpu_texture_bind(handle: i64, srv: i64) -> i32;
+extern "C" fn gpu_texture_bind_slot(handle: i64, srv: i64, slot: i32) -> i32;
+extern "C" fn gpu_draw(handle: i64, vb: i64, ib: i64, cb: i64, stride: i64, index_count: i64, topo: i64) -> i32;
+
+/// Create the GPU device together with its window.  Returns 0 on failure
+/// (non-Windows hosts, or no D3D11-capable adapter).
+fn gpu_init(width: i32, height: i32, title: str) -> i64 {
+    return gpu_window_open(width, height, cstr(title), str_len(title));
+}
+
+fn gpu_alive(handle: i64) -> bool {
+    return gpu_window_poll(handle) != 0;
+}
+
+fn gpu_close(handle: i64) -> i32 {
+    return gpu_window_close(handle);
+}
+
+fn gpu_title(handle: i64, text: str) {
+    gpu_set_title(handle, cstr(text), str_len(text));
+}
+
+fn gpu_clear(handle: i64, r: f32, g: f32, b: f32, a: f32) -> i32 {
+    return gpu_begin_frame(handle, r, g, b, a);
+}
+
+fn gpu_present(handle: i64) -> i32 {
+    return gpu_end_frame(handle);
+}
+
+/// Compile HLSL source to GPU byte code.  `entry` is e.g. `"VSMain"`,
+/// `target` is e.g. `"vs_5_0"` / `"ps_5_0"`.
+fn gpu_compile(handle: i64, hlsl: str, entry: str, target: str) -> i64 {
+    return gpu_shader(
+        handle,
+        cstr(hlsl),
+        str_len(hlsl),
+        cstr(entry),
+        str_len(entry),
+        cstr(target),
+        str_len(target),
+    );
+}
+
+fn gpu_vs(handle: i64, code: i64) -> i64 {
+    return gpu_vertex_shader(handle, code);
+}
+
+fn gpu_ps(handle: i64, code: i64) -> i64 {
+    return gpu_pixel_shader(handle, code);
+}
+
+fn gpu_vb(handle: i64, data: *u8, bytes: i64, stride: i64) -> i64 {
+    return gpu_vertex_buffer(handle, data, bytes, stride);
+}
+
+fn gpu_ib(handle: i64, data: *u8, bytes: i64) -> i64 {
+    return gpu_index_buffer(handle, data, bytes);
+}
+
+fn gpu_cb(handle: i64, bytes: i64) -> i64 {
+    return gpu_const_buffer(handle, bytes);
+}
+
+fn gpu_cb_update(handle: i64, cb: i64, data: *u8, bytes: i64) -> i32 {
+    return gpu_update_const_buffer(handle, cb, data, bytes);
+}
+
+fn gpu_texture(handle: i64, width: i32, height: i32, format: u32, data: *u8, bytes: i64) -> i64 {
+    return gpu_texture_bc(handle, width, height, format, data, bytes);
+}
+
+/// Bind a texture (SRV handle from `gpu_texture`) to `t0`/`s0` for later draws.
+fn gpu_bind(handle: i64, srv: i64) -> i32 {
+    return gpu_texture_bind(handle, srv);
+}
+
+/// Bind a texture to pixel-shader slot `slot` (0 = albedo, 1 = normal map, …).
+fn gpu_bind_slot(handle: i64, srv: i64, slot: i32) -> i32 {
+    return gpu_texture_bind_slot(handle, srv, slot);
+}
+
+fn gpu_draw_indexed(handle: i64, vb: i64, ib: i64, cb: i64, stride: i64, index_count: i64) -> i32 {
+    return gpu_draw(handle, vb, ib, cb, stride, index_count, GPU_TRIANGLELIST);
+}
+
+fn gpu_draw_strip(handle: i64, vb: i64, ib: i64, cb: i64, stride: i64, index_count: i64) -> i32 {
+    return gpu_draw(handle, vb, ib, cb, stride, index_count, GPU_TRIANGLESTRIP);
+}
